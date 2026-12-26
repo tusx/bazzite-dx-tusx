@@ -37,7 +37,10 @@ class Release(unittest.TestCase):
         self.assertIn('bash trust "$CREDENTIALS_DIRECTORY/testkey" "$fingerprint"', guest)
         self.assertIn('name=org.test.proof', vm)
         self.assertIn('exec 3>/dev/virtio-ports/org.test.proof', guest)
-        self.assertIn('boot_id)" >&3', guest)
+        self.assertIn('"$boot_id" >&3', guest)
+        self.assertIn("mktemp -d /var/tmp/", guest)
+        self.assertLess(guest.index("trap failed ERR"), guest.index("touch "))
+        self.assertLess(guest.index("bootc rollback"), guest.index("printf 'PASS"))
 
     def test_cost_scope(self):
         env = dict(GITHUB_REPOSITORY=p.REPO, GITHUB_REF=p.MAIN, GITHUB_SHA=REV,

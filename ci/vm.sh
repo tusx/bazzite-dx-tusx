@@ -17,7 +17,7 @@ cosign verify --key "$key" --new-bundle-format=false "$src@$prior" >/dev/null
 # Do not copy runner registry credentials or keys into the VM.
 sudo podman pull --quiet "$src@$prior" >/dev/null
 cd "$work"
-curl --proto '=https' -fsSL https://raw.githubusercontent.com/ublue-os/bazzite/7f9bea07279444adb1d084a949a4a88a8711dbc2/secure_boot.der -o kernel.der
+curl --proto '=https' --proto-redir '=https' --retry 5 --retry-max-time 100 --max-time 20 -fsSL https://raw.githubusercontent.com/ublue-os/bazzite/7f9bea07279444adb1d084a949a4a88a8711dbc2/secure_boot.der -o kernel.der
 echo '4e5c68474cb133fd8984d9599762cece9100c3e6cd8a9709aeaabd85dd9e70d1  kernel.der' | sha256sum -c -
 openssl x509 -inform DER -in kernel.der -out kernel.pem
 virt-fw-vars --input /usr/share/OVMF/OVMF_VARS_4M.ms.fd --output vars.fd \
