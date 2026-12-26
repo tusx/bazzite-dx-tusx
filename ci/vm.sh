@@ -7,11 +7,6 @@ set -euo pipefail
 [[ $CANDIDATE =~ ^sha256:[a-f0-9]{64}$ ]]
 prior=${OLD:-$BASE_SHA}
 [[ $prior =~ ^sha256:[a-f0-9]{64}$ && $prior != "$CANDIDATE" ]]
-test -c /dev/kvm
-test "$(df --output=avail -BG /var/lib | tail -1 | tr -dc 0-9)" -gt 44
-sudo apt-get -qq update
-sudo apt-get -qq install -y --no-install-recommends acl qemu-system-x86 ovmf-generic python3-virt-firmware
-sudo setfacl -m "u:$(id -u):rw" /dev/kvm
 test -w /dev/kvm
 work=$(mktemp -d "$RUNNER_TEMP/boot.XXXXXXXX")
 cp ci/{guest,trust}.sh build_files/check.sh test.pub "$work"

@@ -10,6 +10,7 @@ libvirt, virt-manager, Flatpak Builder, btop and fastfetch. Build checks
 fail when required components disappear. Add signed Fedora packages for
 Syncthing, Node.js and npm. Install the checksum-pinned upstream mergerfs
 distribution for administrator mounts, excluding its setuid helper.
+Avoid running two Syncthing instances on the same folders.
 No drives, exports, accounts, login sessions, networks or fan policies
 are configured. Use user-managed applications and containers for other
 development tools. Keep per-device configuration outside this repository.
@@ -39,15 +40,26 @@ branches, unreviewed changes and unauthorized deployments.
    `TEST_PUBLIC_B64` and `RELEASE_PUBLIC_B64`. Distribute the release
    verification key and its SHA-256 fingerprint through a trusted channel.
    Never trust the candidate key on installed systems.
-3. Set repository variables `IMAGE_CI=enabled` and `PUBLIC_BUILD_UNTIL`
-   to a reviewed UTC date up to 27 days ahead. Renew only after checking
-   pricing and controls. The date limits builds. Only the account owner
-   can enforce billing limits. Missing gates or failures block promotion.
-4. For the first release only, dispatch with `bootstrap=true` when there
-   is no stable manifest. The signed DX base is then the prior boot.
-   Subsequent runs require the existing release signature and skip
-   identical source revision and base digest. Review and update pinned
-   inputs in source when dependencies or signing roots change.
+3. After the one-time billing and public-runner checks, set repository
+   variable `ZERO_SPEND_CONFIRMED=true`. Leave `IMAGE_CI` and
+   `PROMOTE_STABLE` unset. Dispatch the default capacity-only job on main.
+   This probes KVM, RAM and disk after ephemeral runner cleanup. It needs
+   no signing secrets, builds nothing and cannot publish. Only the owner
+   can enforce billing limits. Revoke the confirmation if terms change.
+4. After signing setup, set `IMAGE_CI=enabled`. Dispatch with
+   `capacity_only=false` and `bootstrap=true` for the first VM test
+   without stable. Leave `allow_release=false`. The signed DX base is
+   the first prior boot. First publication can require making the package
+   public before retrying the VM run. Inspect all evidence.
+5. Only after release approval, set `PROMOTE_STABLE=enabled`. The first
+   release needs another full initial dispatch with `allow_release=true`.
+   Scheduled and main push jobs then promote automatically after all
+   checks pass. Manual runs require explicit release permission each time.
+   Existing stable signatures are mandatory after bootstrap. Identical
+   source revision and base digest skip the build. No calendar renewal
+   is required. GitHub can [disable the schedule after 60 inactive days](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows).
+   Re-enable it if that happens. Update pinned inputs when dependencies or
+   roots change.
 
 The workflow checks upstream signatures and transparency log proofs with
 Cosign and builds from the exact digest in a fresh allowlisted context.
@@ -59,7 +71,7 @@ boots must report the exact prior, candidate and rolled-back prior digests.
 The guest checks enforcing SELinux, the update timer, firewall and display
 manager. It also exercises a temporary mergerfs mount on the candidate.
 Failure to boot, a timeout or a missing check blocks release. This tests
-virtual hardware only. The VM needs KVM, 8 GiB guest RAM and over 44 GiB
+virtual hardware only. The VM needs KVM, 8 GiB guest RAM, 10 GiB available RAM and 44 GiB
 free on the ephemeral runner after template cleanup. The build checks for
 32 GiB. Standard runner capacity is not guaranteed.
 

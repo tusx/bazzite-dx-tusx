@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Small, digest-only control plane. Never print registry or signing credentials."""
-import datetime
 import hashlib
 import json
 import os
@@ -37,13 +36,12 @@ def checked(value):
     return value
 
 
-def guard(e, now):
+def guard(e):
     require(e["GITHUB_REPOSITORY"] == REPO and e["GITHUB_REF"] == MAIN and
             e["RUNNER_ENVIRONMENT"] == "github-hosted" and e["VISIBILITY"] == "public"
             and e["RUNNER_ARCH"] == "X64" and e["GITHUB_ACTIONS"] == "true", "runner or repository")
     require(re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", e["GITHUB_SHA"]), "revision")
-    until = datetime.date.fromisoformat(e["PUBLIC_BUILD_UNTIL"])
-    require(0 <= (until - now).days <= 27, "renew public runner and GHCR cost review")
+    require(e.get("ZERO_SPEND_CONFIRMED") == "true", "zero-spend setup required")
 
 
 def fetch(request):
@@ -169,6 +167,7 @@ def freshness():
 
 
 def promote():
+    require(ENV.get("PROMOTE_STABLE") == "enabled", "release disabled")
     require(ENV["PROOF"] == ENV["CANDIDATE"] and
             ENV["ROLLBACK"] == (ENV["OLD"] or ENV["BASE_SHA"]), "missing VM results")
     validate()
@@ -183,9 +182,11 @@ def promote():
 
 
 if __name__ == "__main__":
-    guard(ENV, datetime.datetime.now(datetime.timezone.utc).date())
+    guard(ENV)
     command = sys.argv[1]
-    if command == "plan":
+    if command == "guard":
+        print("Public hosted runner gate passed")
+    elif command == "plan":
         plan()
     elif command == "sign-test":
         provenance()

@@ -3,6 +3,14 @@ name: Build and verify Bazzite DX TUSX
 on:
   workflow_dispatch:
     inputs:
+      capacity_only:
+        description: Check free runner capacity only, without building or publishing
+        type: boolean
+        default: true
+      allow_release:
+        description: Permit stable promotion if separately enabled and all checks pass
+        type: boolean
+        default: false
       bootstrap:
         description: Allow the signed upstream as the first rollback baseline
         type: boolean
@@ -18,18 +26,37 @@ concurrency:
   cancel-in-progress: false
 env:
   VISIBILITY: ${{ github.event.repository.visibility }}
-  PUBLIC_BUILD_UNTIL: ${{ vars.PUBLIC_BUILD_UNTIL }}
+  ZERO_SPEND_CONFIRMED: ${{ vars.ZERO_SPEND_CONFIRMED }}
   BOOTSTRAP: ${{ inputs.bootstrap || false }}
-  TEST_PUBLIC_B64: ${{ secrets.TEST_PUBLIC_B64 }}
-  RELEASE_PUBLIC_B64: ${{ secrets.RELEASE_PUBLIC_B64 }}
   IMAGE: ghcr.io/tusx/bazzite-dx-tusx
 
 jobs:
+  capacity:
+    if: >-
+      github.repository == 'tusx/bazzite-dx-tusx' &&
+      github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' &&
+      vars.ZERO_SPEND_CONFIRMED == 'true' && github.event_name == 'workflow_dispatch' &&
+      inputs.capacity_only
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 ci/pipeline.py guard
+      - &space
+        uses: ublue-os/remove-unwanted-software@695eb75bc387dbcd9685a8e72d23439d8686cba6
+      - run: bash ci/capacity.sh
+
   plan:
     if: >-
       github.repository == 'tusx/bazzite-dx-tusx' &&
       github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' &&
-      vars.IMAGE_CI == 'enabled' && vars.PUBLIC_BUILD_UNTIL != ''
+      vars.ZERO_SPEND_CONFIRMED == 'true' && vars.IMAGE_CI == 'enabled' &&
+      (github.event_name != 'workflow_dispatch' || !inputs.capacity_only)
     runs-on: ubuntu-26.04
     timeout-minutes: 8
     permissions:
@@ -40,12 +67,13 @@ jobs:
       base: ${{ steps.scan.outputs.base }}
       old: ${{ steps.scan.outputs.old }}
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
+      - *checkout
+      - run: python3 ci/pipeline.py guard
       - run: python3 -B ci/test_pipeline.py
       - &setup
+        env:
+          TEST_PUBLIC_B64: ${{ secrets.TEST_PUBLIC_B64 }}
+          RELEASE_PUBLIC_B64: ${{ secrets.RELEASE_PUBLIC_B64 }}
         run: bash ci/setup.sh
       - id: scan
         env:
@@ -69,8 +97,7 @@ jobs:
     steps:
       - *checkout
       - *setup
-      - &space
-        uses: ublue-os/remove-unwanted-software@695eb75bc387dbcd9685a8e72d23439d8686cba6
+      - *space
       - name: Build from verified digest
         run: |
           set -euo pipefail
@@ -149,10 +176,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 ci/pipeline.py validate
       - *space
+      - run: bash ci/capacity.sh
       - id: boot
         run: bash ci/vm.sh
 
   promote:
+    if: >-
+      success() && vars.PROMOTE_STABLE == 'enabled' &&
+      (github.event_name != 'workflow_dispatch' || inputs.allow_release)
     needs: [plan, build, sign-test, vm]
     runs-on: ubuntu-26.04
     timeout-minutes: 12
@@ -171,6 +202,7 @@ jobs:
           BASE_SHA: ${{ needs.plan.outputs.base }}
           OLD: ${{ needs.plan.outputs.old }}
           CANDIDATE: ${{ needs.build.outputs.candidate }}
+          PROMOTE_STABLE: ${{ vars.PROMOTE_STABLE }}
           PROOF: ${{ needs.vm.outputs.proof }}
           ROLLBACK: ${{ needs.vm.outputs.rollback }}
         run: python3 ci/pipeline.py promote

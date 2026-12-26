@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import datetime
 import unittest
 from unittest.mock import patch
 
@@ -13,16 +12,15 @@ REV = "d" * 64
 
 class Release(unittest.TestCase):
     def test_cost_scope(self):
-        now = datetime.date(2025, 1, 1)
         env = dict(GITHUB_REPOSITORY=p.REPO, GITHUB_REF=p.MAIN, GITHUB_SHA=REV,
                    RUNNER_ENVIRONMENT="github-hosted", VISIBILITY="public",
-                   RUNNER_ARCH="X64", GITHUB_ACTIONS="true", PUBLIC_BUILD_UNTIL="2025-01-28")
-        p.guard(env, now)
+                   RUNNER_ARCH="X64", GITHUB_ACTIONS="true", ZERO_SPEND_CONFIRMED="true")
+        p.guard(env)
         for name, value in (("VISIBILITY", "private"), ("GITHUB_REF", "refs/heads/topic"),
-                            ("PUBLIC_BUILD_UNTIL", "2024-12-31"), ("PUBLIC_BUILD_UNTIL", "2025-01-29"),
+                            ("ZERO_SPEND_CONFIRMED", "false"), ("ZERO_SPEND_CONFIRMED", ""),
                             ("GITHUB_REPOSITORY", "fork/image"), ("RUNNER_ENVIRONMENT", "self-hosted")):
             with self.subTest(name=name), self.assertRaises(ValueError):
-                p.guard({**env, name: value}, now)
+                p.guard({**env, name: value})
 
     def test_digests(self):
         for bad in ("stable", A.upper(), "sha256:", B + "0", A + "\n", "@" + A):
@@ -45,10 +43,14 @@ class Release(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         p.prior()
 
+    def test_no_implicit_promotion(self):
+        with patch.dict(p.ENV, PROMOTE_STABLE=""), self.assertRaisesRegex(ValueError, "release disabled"):
+            p.promote()
+
     def test_incomplete_vm_result(self):
         with patch.object(p, "registry", side_effect=AssertionError):
             for proof, rollback in (("", A), (C, ""), (C, B), (B, A)):
-                with patch.dict(p.ENV, CANDIDATE=C, OLD=A, BASE_SHA=B, PROOF=proof, ROLLBACK=rollback):
+                with patch.dict(p.ENV, PROMOTE_STABLE="enabled", CANDIDATE=C, OLD=A, BASE_SHA=B, PROOF=proof, ROLLBACK=rollback):
                     with self.assertRaises(ValueError):
                         p.promote()
 
@@ -58,7 +60,7 @@ class Release(unittest.TestCase):
             p.freshness()
 
     def test_failed_provenance(self):
-        with patch.dict(p.ENV, PROOF=C, ROLLBACK=A, OLD=A, CANDIDATE=C), \
+        with patch.dict(p.ENV, PROMOTE_STABLE="enabled", PROOF=C, ROLLBACK=A, OLD=A, CANDIDATE=C), \
                 patch.object(p, "provenance", side_effect=ValueError("unverified")), \
                 patch.object(p, "sign", side_effect=AssertionError), self.assertRaisesRegex(ValueError, "unverified"):
             p.promote()
