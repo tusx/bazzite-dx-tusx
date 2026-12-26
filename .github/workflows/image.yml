@@ -98,8 +98,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
     env:
       BASE_SHA: ${{ needs.plan.outputs.base }}
     outputs:
@@ -116,11 +114,11 @@ jobs:
           start=$(date +%s)
           free=$(df -B1 --output=avail /var/lib | tail -1)
           context=$(bash ci/context.sh)
-          { sudo podman build --format oci --pull=always --layers=false \
+          { sudo env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin podman build --network=none --http-proxy=false --format oci --pull=always --layers=false \
             --build-arg "BASE=ghcr.io/ublue-os/bazzite-dx@$BASE_SHA" \
             --build-arg "DIGEST=$BASE_SHA" --build-arg "REVISION=$GITHUB_SHA" \
             -t localhost/candidate "$context"; } > "$RUNNER_TEMP/build.log" 2>&1
-          size=$(sudo podman image inspect --format '{{.Size}}' localhost/candidate)
+          size=$(sudo env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin podman image inspect --format '{{.Size}}' localhost/candidate)
           echo "Build seconds $(( $(date +%s) - start )), image bytes $size, free bytes before $free, after $(df -B1 --output=avail /var/lib | tail -1)" >> "$GITHUB_STEP_SUMMARY"
       - id: push
         env:
@@ -132,7 +130,7 @@ jobs:
             exit 1
           }
           tag="test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          { sudo podman push --authfile "$HOME/.docker/config.json" --format oci \
+          { sudo env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin podman push --authfile "$HOME/.docker/config.json" --format oci \
             --digestfile "$RUNNER_TEMP/digest" localhost/candidate "docker://$IMAGE:$tag"; } > "$RUNNER_TEMP/push.log" 2>&1 || {
             echo "::error::Candidate upload failed. Check GHCR package write access and available disk."
             exit 1
@@ -141,12 +139,6 @@ jobs:
           [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           skopeo inspect --raw --authfile "$HOME/.docker/config.json" "docker://$IMAGE@$digest" 2>/dev/null | jq -r '"Pushed layer bytes " + ([.layers[].size]|add|tostring)' >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
-        with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
-          create-storage-record: false
 
   public-pull:
     needs: [plan, build]
@@ -154,12 +146,24 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - *checkout
       - name: Confirm anonymous access to the exact candidate before signing
         env:
           CANDIDATE: ${{ needs.build.outputs.candidate }}
         run: python3 ci/pipeline.py public-gate
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null 2>&1
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.build.outputs.candidate }}
+          push-to-registry: true
+          create-storage-record: false
 
   sign-test:
     needs: [plan, build, public-pull]

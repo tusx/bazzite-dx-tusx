@@ -13,6 +13,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 REPO = "tusx/bazzite-dx-tusx"
 IMAGE = "ghcr.io/" + REPO
 BASE = "ghcr.io/ublue-os/bazzite-dx"
@@ -98,9 +100,14 @@ def verify(image, sha, key, claims=None):
                 for item in result), "identity mismatch")
 
 
-def upstream():
-    data = registry(BASE, "stable")
+def upstream(ref=None):
+    if ref is None:
+        # Release jobs never resolve a moving tag. Recheck the merged lock each time.
+        from build_files.inputs import LOCK, parse
+        ref = parse(LOCK.read_text())["base"]
+    data = registry(BASE, ref)
     sha = digest(data)
+    require(ref == "stable" or checked(ref) == sha, "locked base mismatch")
     verify(BASE, sha, "upstream.pub")
     manifest = json.loads(data)
     require(manifest.get("mediaType", MEDIA) == MEDIA and manifest["layers"] and
@@ -267,10 +274,14 @@ def validate():
     require(ENV["CANDIDATE"] != (ENV["OLD"] or ENV["BASE_SHA"]), "rollback must differ")
 
 
-def freshness():
-    require(ENV["BASE_SHA"] == upstream(), "upstream changed")
+def main_head():
     head = json.loads(fetch("https://api.github.com/repos/" + REPO + "/branches/main"))
     require(head["commit"]["sha"] == ENV["GITHUB_SHA"], "source changed")
+
+
+def freshness():
+    require(ENV["BASE_SHA"] == upstream(), "upstream changed")
+    main_head()
     public_candidate()
     if not ENV["OLD"]:
         require(bootstrap() and registry(IMAGE, "stable", anonymous=True) is None,
@@ -313,6 +324,7 @@ def main():
     elif command == "promote":
         promote()
     elif command == "build":
+        main_head()
         require(upstream() == ENV["BASE_SHA"], "base changed")
         require(shutil.disk_usage("/var/lib").free >= 32 * 1024**3, "need 32 GiB")
     else:

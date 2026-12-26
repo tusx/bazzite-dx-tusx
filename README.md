@@ -48,7 +48,7 @@ This image has no separate game certification. Eligibility can change.
 
 The [Universal Blue template](https://github.com/ublue-os/image-template)
 is adapted for one image. There is no ISO or pull-request job. Only
-main pushes, manual runs on main and the daily upstream check are eligible.
+main pushes, manual runs on main and daily plans on main can build an image.
 The pipeline is off until configured. Review workflow and signing changes
 before merging. Protect main and both GitHub environments against other
 branches, unreviewed changes and unauthorized deployments.
@@ -95,6 +95,62 @@ branches, unreviewed changes and unauthorized deployments.
    Re-enable it if that happens. Update pinned inputs when dependencies or
    roots change.
 
+### Review updates and select inputs
+
+[The input lock](build_files/inputs.lock.json) pins the signed DX digest,
+Fedora version, each added RPM including dependencies by exact name,
+epoch, version, release, architecture and SHA-256, and the mergerfs
+archive and license. Changes require owner review under `/build_files/`.
+Keep human write access limited to the owner and designated collaborator.
+Require owner review, review of the latest push, no unauthorized bypass
+and main-only signing environments. CODEOWNERS alone cannot enforce access.
+
+1. **Discover.** With CI enabled, *Propose reviewed image inputs* runs daily
+   or by owner dispatch on main. Leave `from_main` empty for the latest
+   signed DX and Fedora transaction. A read-only job downloads the base
+   and uses [DNF5 store](https://dnf5.readthedocs.io/en/latest/commands/install.8.html)
+   to resolve dependencies without installing them. It checks signatures
+   against the Fedora release key in DX. Mergerfs stays pinned until a
+   separate reviewed lock edit verifies both replacement hashes. This
+   daily check can pull a full base even when unchanged. It builds no image.
+2. **Review.** A changed lock goes to a separate job with only repository
+   contents write access. It validates the data and creates a new
+   `updates/inputs-…` branch, never force-updating an existing branch.
+   No bot PR or approval permission is needed. In the job summary, check
+   the main and branch SHAs, lock hash and compare link. Confirm the
+   branch still has that exact commit, only the expected main parent,
+   and exactly one changed file, the lock. Stop on any mismatch and
+   generate a fresh proposal if main advanced. Have `1tera-byte` open
+   the PR so the sole code owner `@tusx` can approve and merge. Recheck
+   the head before approval. Review advisories, dependency changes and
+   source signatures independently. An authentic package can be vulnerable.
+3. **Build.** Only a merged lock drives release jobs. The builder fetches
+   exactly those files and checks hashes before running offline. It checks
+   Fedora signatures again, disables repositories and compares the
+   installed RPM set with the allowed additions. Missing files, removals,
+   implicit upgrades or extra packages fail closed. If inputs have expired
+   from mirrors, select a retained signed release or review a new proposal.
+4. **Pause.** Set `PROMOTE_STABLE=paused` to hold automatic builds and
+   promotion. Review already running jobs separately. New lock proposals
+   can still appear and manual candidate tests remain available. Disable
+   `IMAGE_CI` too to suspend scheduled proposals and image planning. Neither
+   setting stops a host's updater or removes a staged deployment.
+5. **Select a commit.** On current main, run the proposal workflow with
+   `from_main` set to a full SHA from `git log --first-parent origin/main`.
+   Only that revision's validated lock is restored via the same PR review.
+   An unmerged commit, a side parent or an older revision without a lock
+   cannot supply a lock. No historical workflow runs. The new image uses
+   today's checks and its new merge revision for provenance. To recover
+   the actual bytes of a previous release use its signed digest and the
+   rollback procedure below. For a code regression review a separate
+   targeted revert, keeping security controls intact.
+6. **Resume.** Verify the intended lock and code on main, merge a fresh
+   proposal if necessary, restore `IMAGE_CI=enabled` and test manually
+   with `capacity_only=false` and `allow_release=false`. After reviewing
+   results set `PROMOTE_STABLE=enabled`. Wait for the next plan or run
+   a fresh main dispatch with release allowed. Only merged main is
+   followed. Open proposals never change the published channel.
+
 ### When the image rebuilds
 
 A push changing only `.github/CODEOWNERS`, the root `README.md`, or both
@@ -103,7 +159,7 @@ skips the workflow. Every other path counts, including license files,
 planner. Keep these two exceptions aligned with the workflow if the
 build context changes.
 
-Daily and manual image checks still verify the upstream digest and the
+Daily and manual image checks verify the locked upstream digest and the
 stable release signature. The planner verifies the base and source
 revision labels against the signed claims before comparing trees. An
 unchanged base and identical source revision skip the build immediately.
@@ -112,11 +168,35 @@ from the public repository and compares both committed trees. Changes
 limited to the same two paths also skip the build. Stable retains its
 original signed revision and provenance. Use that revision for verification.
 
-A changed upstream digest, other source differences, incomplete labels
+A merged lock change, other source differences, incomplete labels
 or unavailable Git history request a full build. A failed signature or
 claim check stops the run. The final freshness check still requires the
 exact main revision, so even a documentation merge during a build can
 block promotion. The next scheduled plan rechecks the outstanding changes.
+
+### Isolation and remaining risks
+
+The resolver, branch writer, image builder, provenance job, test signer,
+VM and release signer run on separate ephemeral GitHub-hosted runners.
+Package execution receives no repository write token, signing keys,
+workspace mount or Actions environment. Only the branch writer can edit
+repository contents. Its token has repository-wide contents permission,
+so branch protection remains essential. The builder has package write
+permission for its later GHCR upload. It gets no OIDC, attestations write
+or signing environment. The upload step authenticates after the offline
+build. A separate job verifies the public digest and attests it without
+executing the image. Only the protected signer jobs receive private keys.
+
+The VM job has read-only permissions. The prior signed image installs
+onto a temporary disk with privileged Podman on that disposable runner.
+QEMU receives public verification material and test instructions, no
+host share, credentials for publication or private keys. Only the first
+boot has outbound networking for the signed switch. Candidate and
+rollback use [restricted user networking](https://www.qemu.org/docs/master/system/invocation.html)
+with no forwarding. The test cannot prove arbitrary software is benign.
+A compromised prior installer, container or hypervisor escape could
+affect the ephemeral job, including the builder's later registry upload
+or the VM's test evidence. Review sources and monitor retained releases.
 
 ### Release verification
 
@@ -187,6 +267,24 @@ before an approved reboot. A rollback changes deployment order and can
 discard a pending update. Resolve or withdraw a faulty release before
 automatic updates re-stage it. Retain the pinned known-good deployment.
 
+### Terminal updates for machines already tracking stable
+
+First inspect `bootc status --json` and verify the intended new signed
+digest and provenance as above. Avoid concurrent update transactions.
+Use [bootc upgrade](https://github.com/bootc-dev/bootc/blob/main/docs/src/man/bootc-upgrade.8.md)
+to check, then stage only after approval.
+
+```bash
+sudo bootc upgrade --check
+sudo bootc upgrade
+bootc status --json
+```
+
+Verify the exact staged digest and `containerPolicy` before a planned
+reboot. Check the booted and rollback digests afterwards. For a deliberate
+freeze on a retained release, use the verified digest switch described
+below and switch back to signed `:stable` after remediation.
+
 ## Emergency security rollback
 
 Use this for a vulnerable package or image when the release key, GitHub
@@ -251,7 +349,7 @@ Confirm the booted digest, policy, services and package versions after
 reboot. On a trusted host, use `rpm -q` with the affected package names
 and compare the installed builds with the fixed versions in the advisory.
 For bundled software such as mergerfs, verify the pinned archive and
-checksum in the release revision's `ci/context.sh`. A rollback can restore an earlier `/etc`, including timer settings.
+checksum in the release revision's lock (or `ci/context.sh` before locks). A rollback can restore an earlier `/etc`, including timer settings.
 Recheck the hold before reconnecting. Persistent data, containers,
 Flatpaks and application state need separate assessment.
 
@@ -266,6 +364,6 @@ switch back to the channel.
 ## Development
 
 Run `python3 -B -m unittest discover -s ci`, ShellCheck on the shell sources
-and actionlint on both workflows. These are control and syntax checks. Boot
+and actionlint on all workflows. These are control and syntax checks. Boot
 evidence comes only from the VM job. See [NOTICE](NOTICE), [GPLv3](LICENSE)
 and [Apache-2.0](LICENSE.Apache-2.0) for attribution and terms.
