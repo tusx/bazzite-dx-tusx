@@ -18,7 +18,9 @@ done
 test -c /dev/virtio-ports/org.test.proof
 exec 3>/dev/virtio-ports/org.test.proof
 test "$(getenforce)" = Enforcing
-mokutil --sb-state | grep -qx 'SecureBoot enabled'
+state=$(mokutil --sb-state)
+grep -qx 'SecureBoot enabled' <<< "$state"
+[[ ${state,,} != *"validation is disabled"* ]]
 systemctl is-active --quiet firewalld.service
 systemctl is-active --quiet uupd.timer
 systemctl is-active --quiet display-manager.service
@@ -40,6 +42,13 @@ case "$phase" in
           .status.rollback.image.imageDigest == $p and
           .status.booted.image.image.signature == "containerPolicy"' <<< "$status" >/dev/null
         bash check
+        # Validate the running candidate against the same pinned certificate as OVMF.
+        kernel="/usr/lib/modules/$(uname -r)/vmlinuz"
+        sbverify --cert "$CREDENTIALS_DIRECTORY/kernelcert" "$kernel" >/dev/null
+        grep -Eq '(^|,)bpf(,|$)' /sys/kernel/security/lsm
+        taint=$(cat /proc/sys/kernel/tainted)
+        [[ $taint =~ ^[0-9]+$ ]]
+        (( (taint & 8192) == 0 ))  # No unsigned module loaded since boot.
         test -e /dev/fuse
         d=$(mktemp -d /var/tmp/diagnostic.XXXXXXXX)
         mkdir "$d"/{one,two,union}

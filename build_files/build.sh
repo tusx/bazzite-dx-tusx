@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
 test "$(uname -m)" = x86_64
+# Start with the exact verified DX base, before any custom package transactions.
+upstream_kernels=$(python3 -I -B /ctx/kernel.py)
 # Use only signed Fedora RPMs for additional distribution packages.
 dnf5 -y --repo=fedora --repo=updates --setopt=gpgcheck=1 \
     --setopt=install_weak_deps=False install syncthing nodejs nodejs-npm
@@ -18,3 +20,8 @@ install -d /usr/share/licenses/bazzite-dx-tusx
 install -m644 /ctx/notices/* /usr/share/licenses/bazzite-dx-tusx/
 mergerfs --version
 bash /ctx/check.sh
+final_kernels=$(python3 -I -B /ctx/kernel.py)
+if [[ $upstream_kernels != "$final_kernels" ]]; then
+    echo "Packaged kernel or configuration changed during customization" >&2
+    exit 1
+fi

@@ -2,10 +2,12 @@
 import io
 import json
 import re
+import subprocess
+from types import SimpleNamespace
 from urllib.error import HTTPError
 import unittest
 from pathlib import Path
-from unittest.mock import mock_open, patch
+from unittest.mock import call, mock_open, patch
 
 import pipeline as p
 
@@ -13,6 +15,93 @@ A = "sha256:" + "a" * 64
 B = "sha256:" + "b" * 64
 C = "sha256:" + "c" * 64
 REV = "d" * 64
+
+
+class Planning(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("sys.stdout", io.StringIO()))
+        self.enterContext(patch.dict(p.ENV, GITHUB_SHA=REV, GITHUB_EVENT_NAME="schedule",
+                                     BOOTSTRAP="false"))
+        self.enterContext(patch.object(p, "upstream", return_value=A))
+        self.enterContext(patch.object(p, "registry", return_value=b"stable"))
+        self.verify = self.enterContext(patch.object(p, "verify"))
+        self.output = self.enterContext(patch.object(p, "output"))
+        self.old = p.digest(b"stable")
+        self.released = "e" * 64
+
+    def plan(self, paths=b"", *, base=A, revision=None, failure=None):
+        labels = {"org.opencontainers.image.base.digest": base}
+        if revision is not None:
+            labels["org.opencontainers.image.revision"] = revision
+        config = json.dumps({"config": {"Labels": labels}})
+        with patch.object(subprocess, "check_output",
+                          side_effect=[config, failure or b"", b"commit", paths]) as commands:
+            p.plan()
+        return commands
+
+    def test_filters_match_exactly(self):
+        workflow = Path(__file__).parents[1] / ".github/workflows/image.yml"
+        ignored = workflow.read_text().split("    paths-ignore:\n")[1].split("  schedule:")[0]
+        self.assertEqual(ignored.splitlines(), ["      - '.github/CODEOWNERS'", "      - 'README.md'"])
+        self.assertEqual(p.NON_BUILD_PATHS, {b".github/CODEOWNERS", b"README.md"})
+
+    def test_scheduled_and_manual_skips_use_signed_old_revision(self):
+        for event in ("schedule", "workflow_dispatch", "push"):
+            for paths in (b"", b"README.md\0", b".github/CODEOWNERS\0", b".github/CODEOWNERS\0README.md\0"):
+                with self.subTest(event=event, paths=paths), patch.dict(p.ENV, GITHUB_EVENT_NAME=event):
+                    self.verify.reset_mock()
+                    self.output.reset_mock()
+                    commands = self.plan(paths, revision=self.released)
+                    self.assertEqual(self.verify.call_args_list, [
+                        call(p.IMAGE, self.old, "release.pub"),
+                        call(p.IMAGE, self.old, "release.pub", {"base": A, "revision": self.released})])
+                    self.assertEqual(commands.call_args_list[1].args[0][-1], self.released)
+                    self.assertEqual(commands.call_args.args[0][-3:], [self.released, REV, "--"])
+                    self.output.assert_called_once_with(changed="false")
+
+    def test_exact_revision_skips_without_git(self):
+        self.assertEqual(self.plan(revision=REV).call_count, 1)
+        self.verify.assert_called_with(p.IMAGE, self.old, "release.pub", {"base": A, "revision": REV})
+        self.output.assert_called_once_with(changed="false")
+
+    def test_mixed_changes_build(self):
+        for path in (b"Containerfile", b"ci/pipeline.py", b".github/workflows/image.yml",
+                     b"build_files/build.sh", b"LICENSE", b"LICENSE.Apache-2.0", b"NOTICE",
+                     b"ci/README.md", b"unknown\npath", b"new-file"):
+            with self.subTest(path=path):
+                self.output.reset_mock()
+                self.plan(b"README.md\0" + path + b"\0.github/CODEOWNERS\0", revision=self.released)
+                self.output.assert_called_once_with(changed="true", base=A, old=self.old)
+
+    def test_upstream_only_builds_without_git(self):
+        self.assertEqual(self.plan(base=B, revision=REV).call_count, 1)
+        self.output.assert_called_once_with(changed="true", base=A, old=self.old)
+
+    def test_missing_or_malformed_revision_never_reaches_git(self):
+        for revision in (None, "", "d" * 40, "--help", REV + "\n"):
+            with self.subTest(revision=revision):
+                self.output.reset_mock()
+                self.assertEqual(self.plan(revision=revision).call_count, 1)
+                self.output.assert_called_once_with(changed="true", base=A, old=self.old)
+
+    def test_unavailable_history_builds(self):
+        self.plan(revision=self.released, failure=subprocess.CalledProcessError(128, ["git"]))
+        self.output.assert_called_once_with(changed="true", base=A, old=self.old)
+
+    def test_failed_stable_signature_or_claims_stop_planning(self):
+        for failures in ([ValueError("digest")], [None, ValueError("claims")]):
+            self.verify.side_effect = failures
+            with patch.object(p, "same_inputs", side_effect=AssertionError), self.assertRaises(ValueError):
+                self.plan(revision=self.released)
+            self.output.assert_not_called()
+
+    def test_cleanup_uses_minimum_available_space(self):
+        for sizes, expected in (((80, 81, 82), "false"), ((85, 79, 82), "true")):
+            self.output.reset_mock()
+            usage = [SimpleNamespace(free=n * 1024**3) for n in sizes]
+            with patch.dict(p.ENV, RUNNER_TEMP="."), patch.object(p.shutil, "disk_usage", side_effect=usage):
+                p.space()
+            self.output.assert_called_once_with(cleanup=expected)
 
 
 class Release(unittest.TestCase):
@@ -58,14 +147,6 @@ class Release(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p.checked(bad)
         self.assertEqual(B, p.checked(B))
-
-    def test_skip(self):
-        labels = {"org.opencontainers.image.base.digest": A,
-                  "org.opencontainers.image.revision": REV}
-        self.assertTrue(p.current(labels, A, REV))
-        self.assertFalse(p.current(labels, B, REV))
-        self.assertFalse(p.current(labels, A, "d" * 40))
-        self.assertFalse(p.current({}, A, REV))
 
     def test_first_run(self):
         with patch.object(p, "registry", return_value=None):
@@ -147,6 +228,15 @@ class Release(unittest.TestCase):
             request = fetch.call_args.args[0]
             self.assertEqual(request.method, "PUT")
             self.assertEqual(request.get_header("If-none-match"), "*")
+
+    def test_rollback_write_is_conditional(self):
+        data = b"manifest"
+        with patch.dict(p.ENV, CANDIDATE=p.digest(data), OLD=A), \
+                patch.object(p, "fetch", side_effect=[b'{"token":"test"}', b""]) as fetch:
+            p.registry(p.IMAGE, "stable", data, if_match=A)
+            request = fetch.call_args.args[0]
+            self.assertEqual(request.method, "PUT")
+            self.assertEqual(request.get_header("If-match"), f'"{A}"')
 
     def test_no_implicit_promotion(self):
         with patch.dict(p.ENV, PROMOTE_STABLE=""), self.assertRaisesRegex(ValueError, "release disabled"):
