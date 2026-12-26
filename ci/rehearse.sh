@@ -15,7 +15,8 @@ fail() {
     fi
     exit 1
 }
-trap 'fail $LINENO' ERR
+exec 4>&1
+trap 'fail $LINENO >&4' ERR
 step() { section=$1; echo "Phase $section at ${SECONDS}s"; : > "$work/current.log"; }
 step build-A
 ctx=$(bash ci/context.sh)
@@ -158,14 +159,17 @@ for phase in base first update second rollback; do
     vm=$!
     elapsed=0
     lines=0
-    while kill -0 "$vm" 2>/dev/null; do
-        sleep 5
-        elapsed=$((elapsed+5))
+    events() {
         if [[ -f $phase.serial ]]; then
-            tr -d '\r' < "$phase.serial" | grep -E '^(MARK [a-z0-9-]+|FAIL [a-z0-9-]+ [0-9]+)$' >events || true
+            tr -d '\r' < "$phase.serial" | grep -Eo '(MARK [a-z0-9-]+|FAIL [a-z0-9-]+ [0-9]+)' >events || true
             tail -n "+$((lines+1))" events
             lines=$(wc -l < events)
         fi
+    }
+    while kill -0 "$vm" 2>/dev/null; do
+        sleep 5
+        elapsed=$((elapsed+5))
+        events
         if ((elapsed >= 180 && lines == 0)); then
             grep -Eio 'security violation|bad shim signature|verification failed|failed to start [a-zA-Z0-9.-]+|kernel panic|failed to mount|emergency mode|dracut-initqueue|no bootable device|unable to mount|g.service|booting linux|invalid signature|grub rescue|reached target [a-zA-Z0-9 .-]+|login:|systemd [0-9]+' "$phase.console" | tail -20 || true
             kill "$vm" || true
@@ -173,7 +177,11 @@ for phase in base first update second rollback; do
         fi
     done
     wait "$vm"
-    boot=$(tr -d '\r' < "$phase.serial" | awk -v n="$nonce" -v p="$phase" -v d="$expected" \
+    events
+    echo "Serial bytes $(wc -c < "$phase.serial")"
+    grep -Eio "security violation|kernel panic|emergency mode|watchdog|shutdown|powering off|rebooting|systemd-shutdown|failed to start g.service|g.service: [a-z]+|systemd-coredump|oom-kill" "$phase.console" | tail -12 || true
+    echo "Boot time ${elapsed}s, free disk bytes $(df --output=avail -B1 . | tail -1)"
+    boot=$(tr -d '\r' < "$phase.serial" | grep -Eo 'PASS [a-f0-9]{32} [a-z]+ sha256:[a-f0-9]{64} [0-9a-f-]{36}' | awk -v n="$nonce" -v p="$phase" -v d="$expected" \
         'NF==5 && $1=="PASS" && $2==n && $3==p && $4==d { print $5 }')
     [[ $boot =~ ^[0-9a-f-]{36}$ && -z ${seen[$boot]+x} ]]
     seen[$boot]=1

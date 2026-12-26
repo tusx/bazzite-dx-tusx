@@ -7,16 +7,20 @@ read -r phase expected a b fingerprint nonce persist < request
 exec 3>&1
 exec >/run/rehearsal.log 2>&1
 stage=init
-mark() { stage=$1; echo "MARK $stage" >&3; }
+mark() { stage=$1; printf '\nMARK %s\n' "$stage" >&3; }
 failed() {
     trap - ERR
     set +e
     echo "FAIL $stage $1" >&3
     journalctl -b -u uupd.service --no-pager >>/run/rehearsal.log
     for token in signature certificate denied unknown unreachable timeout metered battery cpu inhibited \
-        failed permission incompatible unsupported readonly connection refused resolve missing; do
+        failed permission incompatible unsupported readonly connection refused resolve missing \
+        policy signatureverification unsigned digest authentication invalid connectivity \
+        layer manifest storage containers ostree mismatch x509 authorized checksum \
+        malformed corrupt space selinux 'not-found'; do
         if grep -qi "$token" /run/rehearsal.log; then echo "MARK diagnostic-$token" >&3; fi
     done
+    sleep 2
     systemctl --no-block poweroff
     exit 1
 }
@@ -26,8 +30,14 @@ test "$(systemd-detect-virt --vm)" = kvm
 test "$(getenforce)" = Enforcing
 mokutil --sb-state | grep -qx 'SecureBoot enabled'
 mark secureboot-selinux
+for _ in {1..60}; do
+    if systemctl is-active --quiet firewalld.service && systemctl is-active --quiet uupd.timer; then break; fi
+    sleep 1
+done
 systemctl is-active --quiet firewalld.service
+mark firewall
 systemctl is-enabled --quiet uupd.timer
+mark timer-enabled
 systemctl is-active --quiet uupd.timer
 for _ in {1..60}; do
     if systemctl is-active --quiet display-manager.service; then break; fi
@@ -37,6 +47,7 @@ systemctl is-active --quiet display-manager.service
 mark desktop
 status=$(bootc status --json)
 booted=$(jq -er '.status.booted.image.imageDigest' <<< "$status")
+if [[ $booted =~ ^sha256:[0-9a-f]{64}$ ]]; then mark "booted-${booted#sha256:}"; fi
 test "$booted" = "$expected"
 test "$(jq -r '.status.staged' <<< "$status")" = null
 target=registry.test:5443/rehearsal:channel
@@ -58,7 +69,8 @@ case "$phase" in
         printf '%s registry.test\n' "$gateway" >> /etc/hosts
         install -Dm644 ca /etc/containers/certs.d/registry.test:5443/ca.crt
         restorecon -RF /etc/containers/certs.d
-        bash trust testkey "$fingerprint"
+        bash trust "$CREDENTIALS_DIRECTORY/testkey" "$fingerprint"
+        mark trust-installed
         mkdir -p /etc/uupd
         cat > /etc/uupd/config.json <<'CONFIG'
 {"modules":{"system":{"disable":false},"brew":{"disable":true},"flatpak":{"disable":true},"distrobox":{"disable":true},"fwupd":{"disable":true}}}
@@ -66,6 +78,9 @@ CONFIG
         restorecon -RF /etc/uupd
         mark registry-connect
         curl --retry 3 --cacert ca -fsS https://registry.test:5443/v2/
+        mark verify-registry
+        skopeo inspect --raw "docker://$target" > /run/channel-manifest
+        test "$(sha256sum < /run/channel-manifest | cut -d' ' -f1)" = "${a#sha256:}"
         mark switch-to-a
         bootc switch --retain --enforce-container-sigpolicy "$target"
         bootc status --json | jq -e --arg a "$a" --arg t "$target" '
@@ -85,6 +100,7 @@ CONFIG
         ;;
     update)
         mark check-new-tag
+        sleep 15
         test "$(skopeo inspect --raw "docker://$target" | sha256sum | cut -d' ' -f1)" = "${b#sha256:}"
         systemctl is-active --quiet uupd.timer
         systemctl cat uupd.service | grep -q '^ExecStart=/usr/bin/uupd '
@@ -109,15 +125,21 @@ DROPIN
         done
         ((now > old))
         mark real-timer-fired
+        service_time() {
+            busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/uupd_2eservice \
+                org.freedesktop.systemd1.Service "ExecMain${1}TimestampMonotonic" | awk '{print $2}'
+        }
         for _ in {1..300}; do
-            since=$(systemctl show uupd.service -p ExecMainStartTimestampMonotonic --value)
-            end=$(systemctl show uupd.service -p ExecMainExitTimestampMonotonic --value)
+            since=$(service_time Start)
+            end=$(service_time Exit)
             if [[ $since =~ ^[0-9]+$ && $end =~ ^[0-9]+$ ]] && ((since >= now && end > since)); then break; fi
             sleep 2
         done
         ((since >= now && end > since))
         test "$(systemctl show uupd.service -p Result --value)" = success
         test "$(systemctl show uupd.service -p ExecMainStatus --value)" = 0
+        journalctl -b -u uupd.service -o cat --no-pager > /run/timer-service
+        grep -Eiq 'bootc.*upgrade.*progress-fd' /run/timer-service
         mark updater-finished
         bootc status --json | jq -e --arg b "$b" --arg a "$a" --arg t "$target" '
           .status.booted.image.imageDigest==$a and
@@ -137,5 +159,5 @@ DROPIN
         ;;
     *) failed "$LINENO" ;;
 esac
-printf 'PASS %s %s %s %s\n' "$nonce" "$phase" "$booted" "$(cat /proc/sys/kernel/random/boot_id)" >&3
+printf '\nPASS %s %s %s %s\n' "$nonce" "$phase" "$booted" "$(cat /proc/sys/kernel/random/boot_id)" >&3
 systemctl --no-block poweroff
