@@ -7,7 +7,10 @@ Use only a promoted digest with verifiable release evidence.
 The signed DX base supplies the kernel, AMD firmware and Mesa, Plasma,
 KDE Connect, NFS utilities, Waydroid, Docker, Podman and Quadlet, QEMU,
 libvirt, virt-manager, Flatpak Builder, btop and fastfetch. Build checks
-fail when required components disappear. Add signed Fedora packages for
+check packaged kernels and firmware classes, audio, networking and the
+KDE session. Recovery prerequisites include the NFS client, Python 3.11
+or later, rsync, OpenSSH client, tar, Flatpak, zstd and findmnt. These
+checks do not certify physical hardware or user applications. Add signed Fedora packages for
 Syncthing, Node.js and npm. Install the checksum-pinned upstream mergerfs
 distribution for administrator mounts, excluding its setuid helper.
 Avoid running two Syncthing instances on the same folders.
