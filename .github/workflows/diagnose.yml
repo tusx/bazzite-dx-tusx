@@ -28,6 +28,8 @@ jobs:
           git clone --quiet --no-tags --single-branch --branch ci/diagnose-gate https://github.com/tusx/bazzite-dx-tusx.git .
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --exit-code --quiet "$REVIEW" HEAD -- ci/vm.sh ci/guest.sh ci/setup.sh ci/trust.sh ci/pipeline.py build_files Containerfile .github/workflows/image.yml
+          # Exact guest script from PR commit 066e6adac928a83c10420c6c0892ccd20b0be441bc23232f7a82a3a736c52e97.
+          echo "a9c8f8b4710a18a556b6e9c0d6d0f2669cbd194a839ccbca7eef11707bb15bbb  ci/diagnose-guest.sh" | sha256sum -c -
           python3 -B ci/test_pipeline.py
       - name: Prepare pinned verifier and public verification material
         env:

@@ -35,7 +35,7 @@ truncate -s 64G disk/guest.raw
     -v /var/lib/containers:/var/lib/containers -v /dev:/dev -v "$work/disk:/disk" \
     "$src@$prior" bootc install to-disk --via-loopback --generic-image \
     --filesystem ext4 --enforce-container-sigpolicy --target-imgref "$src@$prior" \
-    --karg systemd.wants=g.service --karg bluetooth.disable_ertm=1 --karg console=tty0 --karg console=ttyS0,115200n8 /disk/guest.raw; } >install.log 2>&1
+    --karg systemd.wants=g.service --karg bluetooth.disable_ertm=1 /disk/guest.raw; } >install.log 2>&1
 # All later deployments are fetched by the guest with its own enforced policy.
 { sudo podman image rm "$src@$prior"; } >cleanup.log 2>&1
 echo "Installed prior at ${SECONDS}s"
@@ -97,7 +97,7 @@ PYTHON
         -drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
         -drive if=pflash,unit=1,format=raw,file=vars.fd \
         -drive if=virtio,format=raw,file=disk/guest.raw -nic user,model=virtio-net-pci \
-        -serial "file:$phase.console" -device virtio-serial-pci \
+        -serial null -device virtio-serial-pci \
         -chardev "file,id=proof,path=$phase.serial" -device virtserialport,chardev=proof,name=org.test.proof \
         -fw_cfg name=opt/io.systemd.credentials/systemd.extra-unit.g.service,file=unit \
         -fw_cfg name=opt/io.systemd.credentials/guest,file=guest.sh \
@@ -106,28 +106,16 @@ PYTHON
         -fw_cfg name=opt/io.systemd.credentials/trust,file=trust.sh \
         -fw_cfg name=opt/io.systemd.credentials/testkey,file=test.pub >qemu.log 2>&1 &
     vm=$!
-    lines=0
-    short=1
-    if [[ $phase == before ]]; then short=0; fi
-    events() {
-        if [[ -f $phase.serial ]]; then
-            tr -d '\r' < "$phase.serial" | grep -E '^(MARK [a-z0-9-]+|FAIL [a-z0-9-]+ [0-9]+)$' >events || true
-            tail -n "+$((lines+1))" events
-            lines=$(wc -l <events)
-        fi
-    }
     while kill -0 "$vm" 2>/dev/null; do
         sleep 5
-        events
-        if ((SECONDS > 180 && lines == 0)) || ((SECONDS > 300 && short == 1)); then
-            echo "::error::Guest progress timed out"
-            grep -Eio 'security violation|kernel panic|emergency mode|failed to start g.service|g.service: [a-z]+|ordering cycle|display-manager.service|sddm.service|dependency failed|invalid signature|permission denied|denied|rebooting|login:|not found' "$phase.console" | tail -15 || true
+        if ((SECONDS > 300)) && [[ $phase != before ]]; then
+            echo "::error::Guest validation timed out"
             kill "$vm" || true
             exit 1
         fi
     done
     wait "$vm"
-    events
+    echo "Guest exited after ${SECONDS}s"
     boot=$(tr -d '\r' < "$phase.serial" | awk -v n="$nonce" -v p="$phase" -v d="$expected" \
         'NF==5 && $1=="PASS" && $2==n && $3==p && $4==d { print $5 }')
     [[ $boot =~ ^[0-9a-f-]{36}$ ]]
