@@ -6,6 +6,8 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -134,7 +136,11 @@ class Proposals(unittest.TestCase):
                 u.historical(bad)
 
     def test_no_change_no_output(self):
-        with patch.object(u, "discover", return_value=CURRENT), patch.object(p, "output") as output:
+        service = SimpleNamespace(maintain=lambda old, new: new, verify=lambda obj: None)
+        with patch.dict(sys.modules, advisory=service), patch.object(p, "upstream"), \
+                patch.object(u.history, "tip", return_value=HEAD), \
+                patch.object(u.history, "read_commit", return_value=CURRENT), \
+                patch.object(u, "discover", return_value=CURRENT), patch.object(p, "output") as output:
             u.resolve()
             output.assert_not_called()
 

@@ -1,11 +1,23 @@
-name: Propose reviewed image inputs
+name: Maintain package snapshots
 on:
   schedule:
     - cron: '17 5 * * *'
   workflow_dispatch:
     inputs:
+      remove_packages:
+        description: Remove optional groups, comma-separated nodejs,syncthing,mergerfs
+        type: string
+        default: ''
+      restore_packages:
+        description: Restore optional groups, comma-separated nodejs,syncthing,mergerfs
+        type: string
+        default: ''
+      restore_snapshot:
+        description: Restore source. Use main, latest for fresh resolution, or a full packages SHA
+        type: string
+        default: ''
       merge_approved:
-        description: Check for an owner-approved RPM-only PR if both automation switches are enabled
+        description: Also propose a main lock PR branch or check an existing approved RPM-only PR
         type: boolean
         default: false
       from_main:
@@ -21,6 +33,12 @@ concurrency:
 env:
   VISIBILITY: ${{ github.event.repository.visibility }}
   ZERO_SPEND_CONFIRMED: ${{ vars.ZERO_SPEND_CONFIRMED }}
+  FOLLOW_DX: ${{ vars.FOLLOW_DX }}
+  PROMOTE_STABLE: ${{ vars.PROMOTE_STABLE }}
+  REMOVE_PACKAGES: ${{ inputs.remove_packages || '' }}
+  RESTORE_PACKAGES: ${{ inputs.restore_packages || '' }}
+  RESTORE_SNAPSHOT: ${{ inputs.restore_snapshot || '' }}
+  MERGE_APPROVED: ${{ inputs.merge_approved || false }}
   FROM_MAIN: ${{ inputs.from_main || '' }}
 
 jobs:
@@ -29,7 +47,7 @@ jobs:
       github.repository == 'tusx/bazzite-dx-tusx' &&
       github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' &&
       vars.ZERO_SPEND_CONFIRMED == 'true' && vars.IMAGE_CI == 'enabled' &&
-      vars.PROMOTE_STABLE != 'paused' &&
+      (vars.PROMOTE_STABLE != 'paused' || inputs.remove_packages != '' || inputs.restore_packages != '') &&
       (github.event_name == 'schedule' ||
        (github.event_name == 'workflow_dispatch' && github.actor == 'tusx' && github.triggering_actor == 'tusx'))
     runs-on: ubuntu-26.04
@@ -38,6 +56,7 @@ jobs:
       contents: read
     outputs:
       proposal: ${{ steps.resolve.outputs.proposal }}
+      previous: ${{ steps.resolve.outputs.previous }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -55,7 +74,9 @@ jobs:
 
   proposal-branch:
     needs: resolve
-    if: needs.resolve.outputs.proposal != '' && vars.PROMOTE_STABLE != 'paused'
+    if: >-
+      needs.resolve.outputs.proposal != '' &&
+      (vars.PROMOTE_STABLE != 'paused' || inputs.remove_packages != '' || inputs.restore_packages != '')
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -63,12 +84,12 @@ jobs:
       pull-requests: read
     steps:
       - *checkout
-      - name: Propose a lock and check optional approved RPM merge
+      - run: bash ci/setup.sh upstream-only
+      - name: Advance data-only package history
         env:
           GH_TOKEN: ${{ github.token }}
           AUTO_FOLLOW: ${{ vars.AUTO_FOLLOW }}
           AUTO_MERGE_LOCKS: ${{ vars.AUTO_MERGE_LOCKS }}
-          PROMOTE_STABLE: ${{ vars.PROMOTE_STABLE }}
-          MERGE_APPROVED: ${{ inputs.merge_approved || false }}
+          PREVIOUS: ${{ needs.resolve.outputs.previous }}
           PROPOSAL: ${{ needs.resolve.outputs.proposal }}
         run: python3 -B ci/propose.py publish

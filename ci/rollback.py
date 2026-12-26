@@ -36,6 +36,7 @@ def release(sha):
     p.require(p.digest(config) == json.loads(raw)["config"]["digest"], "config mismatch")
     image = json.loads(config)
     labels = image["config"]["Labels"]
+    p.require(labels.get("io.tusx.inputs.channel", "stable") == "stable", "stable recovery only")
     base = p.checked(labels["org.opencontainers.image.base.digest"])
     revision = labels["org.opencontainers.image.revision"]
     p.require(p.REVISION.fullmatch(revision), "invalid release revision")

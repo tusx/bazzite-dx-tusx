@@ -12,6 +12,19 @@ LOCK = Path("build_files/inputs.lock.json")
 SHA = r"[0-9a-f]{64}"
 NEVRA = re.compile(r"([a-zA-Z0-9][a-zA-Z0-9+_.-]*)-[0-9]+:([a-zA-Z0-9+_.~^-]+\.(?:x86_64|noarch))")
 REQUESTED = {"nodejs", "nodejs-npm", "syncthing"}
+# Only these independently removable additions may enter a package snapshot.
+GROUPS = {
+    "nodejs": {"nodejs", "nodejs-npm", "nodejs22", "nodejs22-libs", "nodejs22-npm"},
+    "syncthing": {"syncthing"},
+    "mergerfs": set(),
+}
+FLAGS = {"omit", "quarantine", "hold"}
+
+
+def excluded(lock):
+    return set(lock.get("omit", [])) | set(lock.get("quarantine", []))
+
+
 FORMAT = r"%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n"
 
 
@@ -25,23 +38,30 @@ def encode(lock):
 
 
 def parse(raw):
-    check(len(raw) <= 32768)
+    check(isinstance(raw, str) and len(raw) <= 32768)
     lock = json.loads(raw)
-    check(raw == encode(lock) and set(lock) == {"base", "fedora", "mergerfs", "rpms"})
+    check(isinstance(lock, dict) and raw == encode(lock) and set(lock) - FLAGS == {"base", "fedora", "mergerfs", "rpms"})
+    flags = set()
+    for key in FLAGS & lock.keys():
+        entries = lock[key]
+        check(isinstance(entries, list) and entries and all(isinstance(v, str) for v in entries))
+        check(entries == sorted(set(entries)) and set(entries) <= GROUPS.keys() - flags)
+        flags.update(entries)
     check(re.fullmatch("sha256:" + SHA, lock["base"]) and re.fullmatch(r"[0-9]{2}", lock["fedora"]))
     fs = lock["mergerfs"]
-    check(set(fs) == {"archive", "license", "version"} and
+    check(isinstance(fs, dict) and set(fs) == {"archive", "license", "version"} and
           re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", fs["version"]) and
           all(re.fullmatch(SHA, fs[k]) for k in ("archive", "license")))
     rpms = lock["rpms"]
-    check(isinstance(rpms, dict) and 0 < len(rpms) <= 96)
+    check(isinstance(rpms, dict) and len(rpms) <= 96)
     names = set()
     for nevra, sha in rpms.items():
         match = NEVRA.fullmatch(nevra)
         check(len(nevra) <= 200 and match and re.fullmatch(SHA, sha))
-        check(match[1] not in names)
+        check(match[1] not in names and nevra.endswith(
+            ".noarch" if match[1] == "nodejs22-npm" else ".x86_64"))
         names.add(match[1])
-    check(REQUESTED <= names)
+    check(names == set().union(*(GROUPS[k] for k in GROUPS.keys() - excluded(lock))))
     return lock
 
 
@@ -90,7 +110,11 @@ def install(root, release):
     lock = parse((root / LOCK.name).read_text())
     rpms = lock["rpms"]
     directory = root / "rpms"
-    check(release == lock["fedora"] and inspect_rpms(directory, release) == rpms)
+    check(release == lock["fedora"])
+    if not rpms:
+        check(not list(directory.glob("*.rpm")))
+        return
+    check(inspect_rpms(directory, release) == rpms)
     before = set(query("-qa", "--qf", FORMAT))
     subprocess.run(["dnf5", "-y", "--disable-repo=*", "--setopt=localpkg_gpgcheck=1",
                     "--setopt=install_weak_deps=False", "install", *sorted(directory.glob("*.rpm"))],
@@ -114,12 +138,13 @@ def download(target, expected, urls):
 def fetch(root, base):
     lock = parse((root / LOCK.name).read_text())
     check(lock["base"] == base)
-    fs = lock["mergerfs"]
-    version = fs["version"]
-    download(root / "mergerfs.tar.gz", fs["archive"], [
-        f"https://github.com/trapexit/mergerfs/releases/download/{version}/mergerfs-{version}-static-linux_amd64.tar.gz"])
-    download(root / "mergerfs.LICENSE", fs["license"], [
-        f"https://raw.githubusercontent.com/trapexit/mergerfs/{version}/LICENSE"])
+    if "mergerfs" not in excluded(lock):
+        fs = lock["mergerfs"]
+        version = fs["version"]
+        download(root / "mergerfs.tar.gz", fs["archive"], [
+            f"https://github.com/trapexit/mergerfs/releases/download/{version}/mergerfs-{version}-static-linux_amd64.tar.gz"])
+        download(root / "mergerfs.LICENSE", fs["license"], [
+            f"https://raw.githubusercontent.com/trapexit/mergerfs/{version}/LICENSE"])
     out = root / "rpms"
     out.mkdir()
     version = lock["fedora"]

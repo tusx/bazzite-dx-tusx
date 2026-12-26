@@ -10,7 +10,7 @@ failed() {
     exit 1
 }
 trap failed ERR
-read -r phase prior candidate fingerprint nonce < request
+read -r phase prior candidate fingerprint nonce lock_sha < request
 for _ in {1..30}; do
     if [[ -c /dev/virtio-ports/org.test.proof ]]; then break; fi
     sleep 1
@@ -41,6 +41,8 @@ case "$phase" in
         jq -e --arg p "$prior" '
           .status.rollback.image.imageDigest == $p and
           .status.booted.image.image.signature == "containerPolicy"' <<< "$status" >/dev/null
+        [[ $lock_sha =~ ^sha256:[0-9a-f]{64}$ ]]
+        echo "${lock_sha#sha256:}  /usr/share/bazzite-dx-tusx/inputs.lock.json" | sha256sum --check --status
         bash check
         # Validate the running candidate against the same pinned certificate as OVMF.
         kernel="/usr/lib/modules/$(uname -r)/vmlinuz"
@@ -49,17 +51,19 @@ case "$phase" in
         taint=$(cat /proc/sys/kernel/tainted)
         [[ $taint =~ ^[0-9]+$ ]]
         (( (taint & 8192) == 0 ))  # No unsigned module loaded since boot.
-        test -e /dev/fuse
-        d=$(mktemp -d /var/tmp/diagnostic.XXXXXXXX)
-        mkdir "$d"/{one,two,union}
-        printf first > "$d/one/one"
-        printf second > "$d/two/two"
-        mergerfs "$d/one:$d/two" "$d/union"
-        mountpoint -q "$d/union"
-        test "$(cat "$d/union/one" "$d/union/two")" = firstsecond
-        touch "$d/union/write"
-        test -f "$d/one/write" || test -f "$d/two/write"
-        umount "$d/union"
+        if command -v mergerfs >/dev/null; then
+            test -e /dev/fuse
+            d=$(mktemp -d /var/tmp/diagnostic.XXXXXXXX)
+            mkdir "$d"/{one,two,union}
+            printf first > "$d/one/one"
+            printf second > "$d/two/two"
+            mergerfs "$d/one:$d/two" "$d/union"
+            mountpoint -q "$d/union"
+            test "$(cat "$d/union/one" "$d/union/two")" = firstsecond
+            touch "$d/union/write"
+            test -f "$d/one/write" || test -f "$d/two/write"
+            umount "$d/union"
+        fi
         bootc rollback
         ;;
     after)

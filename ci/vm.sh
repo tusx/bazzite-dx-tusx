@@ -5,6 +5,7 @@ set -euo pipefail
 [[ $GITHUB_ACTIONS == true && $RUNNER_ENVIRONMENT == github-hosted ]]
 [[ $GITHUB_REPOSITORY == tusx/bazzite-dx-tusx && $GITHUB_REF == refs/heads/main ]]
 [[ $CANDIDATE =~ ^sha256:[a-f0-9]{64}$ ]]
+[[ $LOCK_SHA =~ ^sha256:[0-9a-f]{64}$ ]]
 prior=${OLD:-$BASE_SHA}
 [[ $prior =~ ^sha256:[a-f0-9]{64}$ && $prior != "$CANDIDATE" ]]
 test -w /dev/kvm
@@ -55,7 +56,7 @@ for phase in before candidate after; do
     expected=$prior
     if [[ $phase == candidate ]]; then expected=$CANDIDATE; fi
     nonce=$(openssl rand -hex 24)
-    echo "$phase $prior $CANDIDATE $(sha256sum < test.pub | cut -d' ' -f1) $nonce" > request
+    echo "$phase $prior $CANDIDATE $(sha256sum < test.pub | cut -d' ' -f1) $nonce $LOCK_SHA" > request
     echo "Booting $phase"
     # Runner device ACLs can be reset between VM starts. QEMU stays non-root.
     test "$(id -u)" -ne 0

@@ -9,7 +9,8 @@ import sys
 from urllib.parse import urlencode
 
 import pipeline as p
-from build_files.inputs import LOCK, NEVRA, encode, parse
+import snapshots as history
+from build_files.inputs import FLAGS, GROUPS, LOCK, NEVRA, encode, parse
 
 WORKFLOW = p.REPO + "/.github/workflows/propose-inputs.yml@" + p.MAIN
 
@@ -42,7 +43,7 @@ def historical(selected):
 
 
 def discover(current):
-    base = p.upstream("stable")
+    base = p.upstream("stable" if p.ENV.get("FOLLOW_DX") == "enabled" else current["base"])
     # No mounts, workspace, runner credentials, custom packages or signing environment.
     with Path("build_files/inputs.py").open("rb") as code:
         result = subprocess.check_output(
@@ -52,22 +53,139 @@ def discover(current):
             stdin=code, stderr=subprocess.DEVNULL)
     p.require(len(result) <= 32768, "unexpected resolver output")
     data = json.loads(result)
-    return parse(encode(dict(base=base, mergerfs=current["mergerfs"],
+    return parse(encode(dict(base=base, mergerfs=parse(LOCK.read_text())["mergerfs"],
                              fedora=data["fedora"], rpms=data["rpms"])))
 
 
+def editing():
+    return bool(p.ENV.get("REMOVE_PACKAGES") or p.ENV.get("RESTORE_PACKAGES"))
+
+
+def validate_request():
+    e = p.ENV
+    selected = e.get("FROM_MAIN", "")
+    restore = e.get("RESTORE_SNAPSHOT", "")
+    removing, restoring = e.get("REMOVE_PACKAGES", ""), e.get("RESTORE_PACKAGES", "")
+    p.require(bool(restoring) == bool(restore), "restore requires packages and source together")
+    p.require(not (removing and restoring), "choose one package operation")
+    if editing():
+        p.require(not selected and e.get("MERGE_APPROVED") != "true"
+                  and e["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+                  and e["GITHUB_ACTOR"] == e["GITHUB_TRIGGERING_ACTOR"] == "tusx", "owner edit only")
+        names = [v.strip() for v in (removing or restoring).split(",")]
+        p.require(len(names) == len(set(names)) and set(names) <= {"nodejs", "syncthing", "mergerfs"},
+                  "invalid package groups")
+    else:
+        p.require(e.get("PROMOTE_STABLE", "").lower() != "paused", "automatic package maintenance paused")
+
+
 def resolve():
-    current = parse(LOCK.read_text())
+    validate_request()
+    main = parse(LOCK.read_text())
     selected = p.ENV.get("FROM_MAIN")
     if selected:
         proposal = historical(selected)
+        p.require(proposal["mergerfs"] == main["mergerfs"], "unreviewed mergerfs change")
         p.upstream(proposal["base"])
-    else:
-        proposal = discover(current)
-    if current == proposal:
-        print("Inputs unchanged, no proposal")
+        if proposal != main:
+            p.output(proposal=base64.b64encode(encode(proposal).encode()).decode(), previous="main")
         return
-    p.output(proposal=base64.b64encode(encode(proposal).encode()).decode())
+    import advisory
+    head = history.tip()
+    stored = history.read_commit(head) if head else main
+    # Only the already reviewed main pin may replace a stale mergerfs pin.
+    previous = {**stored, "mergerfs": main["mergerfs"]}
+    if editing():
+        restore = p.ENV.get("RESTORE_SNAPSHOT")
+        source = discover(previous) if restore == "latest" else history.select(restore)[1] if restore else None
+        proposal = advisory.edit(previous, source, p.ENV.get("REMOVE_PACKAGES", ""),
+                                 p.ENV.get("RESTORE_PACKAGES", ""), hold=restore != "latest")
+    else:
+        try:
+            resolved = discover(previous)
+        except subprocess.CalledProcessError as error:
+            if error.cmd[0] != "sudo":
+                raise
+            resolved = None
+        proposal = advisory.maintain(previous, resolved)
+        if resolved is None:
+            from build_files.inputs import excluded
+            p.require(proposal["base"] == previous["base"] and excluded(proposal) > excluded(previous),
+                      "resolver unavailable without a new quarantine")
+    proposal = parse(encode(proposal))
+    advisory.verify(proposal)
+    p.upstream(proposal["base"])
+    if head and stored == proposal and p.ENV.get("MERGE_APPROVED") != "true":
+        print("Package snapshot unchanged")
+        return
+    p.output(proposal=base64.b64encode(encode(proposal).encode()).decode(), previous=head or "initial")
+
+
+def check_scope(previous, proposal):
+    """The writer independently restricts edits even if the resolver misbehaves."""
+    def group_data(lock, group):
+        flags = {flag for flag in FLAGS if group in lock.get(flag, [])}
+        packages = {name: sha for name, sha in lock["rpms"].items() if NEVRA.fullmatch(name)[1] in GROUPS[group]}
+        return flags, packages
+
+    if editing():
+        remove = p.ENV.get("REMOVE_PACKAGES", "")
+        selected = {name.strip() for name in (remove or p.ENV["RESTORE_PACKAGES"]).split(",")}
+        protected = GROUPS.keys() - selected
+        for group in selected:
+            flags, _ = group_data(proposal, group)
+            desired = {"omit"} if remove else set() if p.ENV["RESTORE_SNAPSHOT"] == "latest" else {"hold"}
+            p.require(flags == desired, "edit differs from request")
+    else:
+        # The advisory check can move an unsafe held group to permanent
+        # omission. The writer must never silently release or add a hold.
+        held = set(previous.get("hold", []))
+        protected = set(proposal.get("hold", []))
+        p.require(protected <= held and set(proposal.get("omit", [])) ==
+                  set(previous.get("omit", [])) | (held - protected), "owner policy changed")
+    for group in protected:
+        p.require(group_data(previous, group) == group_data(proposal, group), "unrequested package edit")
+
+
+def advance():
+    validate_request()
+    if p.ENV.get("FROM_MAIN"):
+        publish()
+        return
+    previous_sha = p.ENV["PREVIOUS"]
+    parent = "" if previous_sha == "initial" else history.revision(previous_sha)
+    p.require(history.tip() == parent, "package branch changed")
+    main = parse(LOCK.read_text())
+    previous = history.read_commit(parent) if parent else main
+    raw = base64.b64decode(p.ENV["PROPOSAL"], validate=True).decode()
+    proposal = parse(raw)
+    p.require(proposal["mergerfs"] == main["mergerfs"], "unexpected mergerfs change")
+    if editing() or p.ENV.get("FOLLOW_DX") != "enabled":
+        p.require(proposal["base"] == previous["base"] and proposal["fedora"] == previous["fedora"],
+                  "DX tracking disabled")
+    elif proposal["base"] != previous["base"]:
+        p.require(proposal["base"] == p.upstream("stable"), "stale DX input")
+    check_scope(previous, proposal)
+    p.upstream(proposal["base"])
+    if not parent or proposal != previous:
+        # An orphan root and one linear history. Never copy the main tree.
+        tree = api("git/trees", {"tree": [{"path": str(LOCK), "type": "blob", "mode": "100644",
+                                          "content": raw}]})["sha"]
+        sha = api("git/commits", {"tree": tree, "parents": [parent] if parent else [],
+                                  "message": "Update verified public package lock"})["sha"]
+        p.require(history.read_commit(sha, parent=parent) == proposal, "commit verification failed")
+        p.main_head()
+        p.require(history.tip() == parent, "stale package branch")
+        if parent:
+            api("git/refs/heads/" + history.BRANCH, {"sha": sha, "force": False}, method="PATCH")
+        else:
+            api("git/refs", {"ref": "refs/heads/" + history.BRANCH, "sha": sha})
+        p.require(history.tip() == sha, "check package head")
+        with open(p.ENV["GITHUB_STEP_SUMMARY"], "a") as report:
+            print(f"Verified package snapshot `{sha}`, lock `{p.digest(raw.encode())}`.", file=report)
+    if (not editing() and proposal != main and p.ENV.get("MERGE_APPROVED") == "true"
+            and p.ENV.get("GITHUB_EVENT_NAME") == "workflow_dispatch"):
+        publish()
 
 
 def api(path, body=None, *, method="POST"):
@@ -206,6 +324,6 @@ def publish():
 if __name__ == "__main__":
     try:
         authorize()
-        {"resolve": resolve, "publish": publish}[sys.argv[1]]()
+        {"resolve": resolve, "publish": advance}[sys.argv[1]]()
     except Exception as error:
         sys.exit(f"Input proposal failed ({type(error).__name__}). Inspect main and PR state before retrying.")

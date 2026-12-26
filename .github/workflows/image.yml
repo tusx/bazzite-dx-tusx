@@ -8,9 +8,18 @@ on:
         type: boolean
         default: true
       allow_release:
-        description: Publish verified build to stable. Leave off for a candidate test
+        description: Publish the verified build to the selected channel. Leave off for a candidate test
         type: boolean
         default: false
+      package_snapshot:
+        description: Leave blank for main, enter latest or a full verified packages commit SHA
+        type: string
+        default: ''
+      release_channel:
+        description: Select only one publication channel. Security requires explicit enablement
+        type: choice
+        options: [stable, security]
+        default: stable
       bootstrap:
         description: Allow the signed upstream as the first rollback baseline
         type: boolean
@@ -21,6 +30,7 @@ on:
     paths-ignore:
       - '.github/CODEOWNERS'
       - 'README.md'
+      - 'SECURITY-UPDATES.md'
   schedule:
     - cron: '27 6 * * *'
 
@@ -31,6 +41,10 @@ concurrency:
 env:
   VISIBILITY: ${{ github.event.repository.visibility }}
   ZERO_SPEND_CONFIRMED: ${{ vars.ZERO_SPEND_CONFIRMED }}
+  PACKAGE_SNAPSHOT: ${{ inputs.package_snapshot || '' }}
+  FOLLOW_PACKAGES: ${{ vars.FOLLOW_PACKAGES }}
+  RELEASE_CHANNEL: ${{ inputs.release_channel || 'stable' }}
+  SECURITY_CHANNEL: ${{ vars.SECURITY_CHANNEL }}
   AUTO_FOLLOW: ${{ vars.AUTO_FOLLOW }}
   CAPACITY_ONLY: ${{ inputs.capacity_only || false }}
   ALLOW_RELEASE: ${{ inputs.allow_release || false }}
@@ -82,6 +96,9 @@ jobs:
     outputs:
       changed: ${{ steps.scan.outputs.changed }}
       base: ${{ steps.scan.outputs.base }}
+      snapshot: ${{ steps.select.outputs.snapshot }}
+      lock: ${{ steps.select.outputs.lock }}
+      channel_old: ${{ steps.scan.outputs.channel_old }}
       old: ${{ steps.scan.outputs.old }}
     steps:
       - *checkout
@@ -92,6 +109,8 @@ jobs:
           TEST_PUBLIC_B64: ${{ secrets.TEST_PUBLIC_B64 }}
           RELEASE_PUBLIC_B64: ${{ secrets.RELEASE_PUBLIC_B64 }}
         run: bash ci/setup.sh
+      - id: select
+        run: python3 -B ci/snapshots.py plan
       - id: scan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -107,6 +126,8 @@ jobs:
       packages: write
     env:
       BASE_SHA: ${{ needs.plan.outputs.base }}
+      LOCK_SHA: ${{ needs.plan.outputs.lock }}
+      SNAPSHOT_SHA: ${{ needs.plan.outputs.snapshot }}
     outputs:
       candidate: ${{ steps.push.outputs.digest }}
     steps:
@@ -114,6 +135,7 @@ jobs:
       - run: bash ci/setup.sh upstream-only
       - *room
       - *space
+      - run: python3 -B ci/snapshots.py build
       - name: Build from verified digest
         run: |
           set -euo pipefail
@@ -124,6 +146,8 @@ jobs:
           { sudo env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin podman build --network=none --http-proxy=false --format oci --pull=always --layers=false \
             --build-arg "BASE=ghcr.io/ublue-os/bazzite-dx@$BASE_SHA" \
             --build-arg "DIGEST=$BASE_SHA" --build-arg "REVISION=$GITHUB_SHA" \
+            --build-arg "LOCK_SHA=$LOCK_SHA" --build-arg "SNAPSHOT_SHA=$SNAPSHOT_SHA" \
+            --build-arg "RELEASE_CHANNEL=$RELEASE_CHANNEL" \
             -t localhost/candidate "$context"; } > "$RUNNER_TEMP/build.log" 2>&1
           size=$(sudo env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin podman image inspect --format '{{.Size}}' localhost/candidate)
           echo "Build seconds $(( $(date +%s) - start )), image bytes $size, free bytes before $free, after $(df -B1 --output=avail /var/lib | tail -1)" >> "$GITHUB_STEP_SUMMARY"
@@ -197,6 +221,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COSIGN_PRIVATE_KEY: ${{ secrets.TEST_SIGNING_SECRET }}
           BASE_SHA: ${{ needs.plan.outputs.base }}
+          LOCK_SHA: ${{ needs.plan.outputs.lock }}
+          SNAPSHOT_SHA: ${{ needs.plan.outputs.snapshot }}
+          CHANNEL_OLD: ${{ needs.plan.outputs.channel_old }}
           CANDIDATE: ${{ needs.build.outputs.candidate }}
         run: python3 ci/pipeline.py sign-test
 
@@ -210,6 +237,9 @@ jobs:
       attestations: read
     env:
       BASE_SHA: ${{ needs.plan.outputs.base }}
+      LOCK_SHA: ${{ needs.plan.outputs.lock }}
+      SNAPSHOT_SHA: ${{ needs.plan.outputs.snapshot }}
+      CHANNEL_OLD: ${{ needs.plan.outputs.channel_old }}
       OLD: ${{ needs.plan.outputs.old }}
       CANDIDATE: ${{ needs.build.outputs.candidate }}
     outputs:
@@ -226,6 +256,7 @@ jobs:
       - run: bash ci/capacity.sh
       - id: boot
         run: bash ci/vm.sh
+      - run: python3 -B ci/snapshots.py audit
 
   promote:
     if: >-
@@ -250,6 +281,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COSIGN_PRIVATE_KEY: ${{ secrets.SIGNING_SECRET }}
           BASE_SHA: ${{ needs.plan.outputs.base }}
+          LOCK_SHA: ${{ needs.plan.outputs.lock }}
+          SNAPSHOT_SHA: ${{ needs.plan.outputs.snapshot }}
+          CHANNEL_OLD: ${{ needs.plan.outputs.channel_old }}
           OLD: ${{ needs.plan.outputs.old }}
           CANDIDATE: ${{ needs.build.outputs.candidate }}
           PROOF: ${{ needs.vm.outputs.proof }}
