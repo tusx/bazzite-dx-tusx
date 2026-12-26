@@ -1,0 +1,85 @@
+name: Read-only signed deployment diagnostic
+on:
+  push:
+    branches: [ci/diagnose-gate]
+permissions:
+  contents: read
+  attestations: read
+jobs:
+  diagnostic:
+    if: >-
+      github.repository == 'tusx/bazzite-dx-tusx' &&
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/ci/diagnose-gate'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      REVIEW: b6482bbcc5131cdb72c570c9fcad5a0e25f3c74dd510f4b7ba6d14f9afb9cf20
+      BASE_SHA: sha256:f70cbb04cdf69389063ef492c1cacfc8cfab58e01b7c4b0658bdf1a10c203284
+      CANDIDATE: sha256:4e6e2bf78534c99f9bda776e1deab40549384f4b1caf12d629c28bb8e01bc88d
+      VISIBILITY: ${{ github.event.repository.visibility }}
+      OLD: ''
+    steps:
+      - name: Confirm isolated standard runner and identical gate inputs
+        run: |
+          set -euo pipefail
+          [[ $RUNNER_ENVIRONMENT == github-hosted && $RUNNER_OS == Linux && $RUNNER_ARCH == X64 ]]
+          [[ $VISIBILITY == public && -c /dev/kvm ]]
+          git clone --quiet --no-tags --single-branch --branch ci/diagnose-gate https://github.com/tusx/bazzite-dx-tusx.git .
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code --quiet "$REVIEW" HEAD -- ci/vm.sh ci/guest.sh ci/setup.sh ci/trust.sh ci/pipeline.py build_files Containerfile .github/workflows/image.yml
+          python3 -B ci/test_pipeline.py
+      - name: Prepare pinned verifier and public verification material
+        env:
+          TEST_PUBLIC_B64: ${{ secrets.TEST_PUBLIC_B64 }}
+          RELEASE_PUBLIC_B64: ${{ secrets.RELEASE_PUBLIC_B64 }}
+        run: bash ci/setup.sh
+      - name: Check anonymous pulls, source provenance and both signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://ghcr.io/$GITHUB_REPOSITORY@$CANDIDATE" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/image.yml" --source-ref refs/heads/main \
+            --source-digest "$REVIEW" --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 >/dev/null 2>&1
+          unset GH_TOKEN
+          PYTHONPATH=ci python3 -B - <<'PY'
+          import os, pipeline as p
+          p.public_candidate()
+          p.verify(p.BASE, os.environ['BASE_SHA'], 'upstream.pub')
+          p.verify(p.IMAGE, os.environ['CANDIDATE'], 'test.pub',
+                   {'base':os.environ['BASE_SHA'], 'revision':os.environ['REVIEW']})
+          print("Verified published candidate and prior")
+          PY
+      - name: Check VM capacity
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          {
+            sudo apt-get -qq update
+            sudo apt-get -qq install -y --no-install-recommends acl qemu-system-x86 ovmf-generic python3-virt-firmware
+          } > "$RUNNER_TEMP/capacity.log" 2>&1
+          sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          test -w /dev/kvm
+          test -r /usr/share/OVMF/OVMF_VARS_4M.ms.fd
+          test -r /usr/share/OVMF/OVMF_CODE_4M.secboot.fd
+          command -v virt-fw-vars qemu-system-x86_64 podman skopeo >/dev/null
+          python3 - <<'PYTHON'
+          import fcntl, shutil
+          with open('/dev/kvm','rb+',buffering=0) as kvm:
+              if fcntl.ioctl(kvm,0xAE00,0) != 12:
+                  raise SystemExit("KVM API unavailable")
+          mem = int(next(x for x in open('/proc/meminfo') if x.startswith('MemAvailable:')).split()[1])*1024
+          free = min(shutil.disk_usage(p).free for p in ('.','/var/lib'))
+          print("KVM 12, available memory",mem,"free disk",free)
+          if mem < 10*1024**3 or free < 44*1024**3:
+              raise SystemExit("Insufficient capacity")
+          PYTHON
+      - name: Install verified prior to disposable loopback disk
+        run: bash ci/diagnose.sh prepare
+      - name: Boot prior and stage the exact signed candidate
+        run: bash ci/diagnose.sh before
+      - name: Boot candidate and test payload, mergerfs and rollback
+        run: bash ci/diagnose.sh candidate
+      - name: Check restored prior and previous deployment
+        run: bash ci/diagnose.sh after
