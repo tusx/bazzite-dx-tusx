@@ -4,6 +4,12 @@
 set -euo pipefail
 cd "$CREDENTIALS_DIRECTORY"
 read -r phase prior candidate fingerprint nonce < request
+for _ in {1..30}; do
+    if [[ -c /dev/virtio-ports/org.test.proof ]]; then break; fi
+    sleep 1
+done
+test -c /dev/virtio-ports/org.test.proof
+exec 3>/dev/virtio-ports/org.test.proof
 test "$(systemd-detect-virt --vm)" = kvm
 test "$(getenforce)" = Enforcing
 mokutil --sb-state | grep -qx 'SecureBoot enabled'
@@ -17,7 +23,7 @@ test "$(jq -r '.status.staged' <<< "$status")" = null
 case "$phase" in
     before)
         test "$booted" = "$prior"
-        bash trust testkey "$fingerprint"
+        bash trust "$CREDENTIALS_DIRECTORY/testkey" "$fingerprint"
         bootc switch --retain --enforce-container-sigpolicy "ghcr.io/tusx/bazzite-dx-tusx@$candidate"
         bootc status --json | jq -e --arg c "$candidate" '
           .status.staged.image | .imageDigest == $c and .image.signature == "containerPolicy"' >/dev/null
@@ -47,5 +53,5 @@ case "$phase" in
         ;;
     *) exit 1 ;;
 esac
-printf 'PASS %s %s %s %s\n' "$nonce" "$phase" "$booted" "$(cat /proc/sys/kernel/random/boot_id)"
+printf 'PASS %s %s %s %s\n' "$nonce" "$phase" "$booted" "$(cat /proc/sys/kernel/random/boot_id)" >&3
 systemctl --no-block poweroff

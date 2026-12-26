@@ -22,13 +22,14 @@ echo '4e5c68474cb133fd8984d9599762cece9100c3e6cd8a9709aeaabd85dd9e70d1  kernel.d
 openssl x509 -inform DER -in kernel.der -out kernel.pem
 virt-fw-vars --input /usr/share/OVMF/OVMF_VARS_4M.ms.fd --output vars.fd \
     --secure-boot --add-mok "$(cat /proc/sys/kernel/random/uuid)" kernel.pem
+# Match the argument that bazzite-hardware-setup otherwise adds and reboots for.
 mkdir disk
 truncate -s 64G disk/guest.raw
 { sudo podman run --rm --privileged --pid=host --ipc=host --pull=never \
     -v /var/lib/containers:/var/lib/containers -v /dev:/dev -v "$work/disk:/disk" \
     "$src@$prior" bootc install to-disk --via-loopback --generic-image \
     --filesystem ext4 --enforce-container-sigpolicy --target-imgref "$src@$prior" \
-    --karg systemd.wants=g.service /disk/guest.raw; } >install.log 2>&1
+    --karg systemd.wants=g.service --karg bluetooth.disable_ertm=1 /disk/guest.raw; } >install.log 2>&1
 # All later deployments are fetched by the guest with its own enforced policy.
 sudo podman image rm "$src@$prior" >/dev/null
 cat > unit <<'UNIT'
@@ -45,9 +46,8 @@ ImportCredential=trust
 ImportCredential=check
 ImportCredential=testkey
 ExecStart=/usr/bin/bash %d/guest
-StandardOutput=tty
+StandardOutput=journal
 StandardError=journal
-TTYPath=/dev/ttyS1
 UNIT
 declare -A seen=()
 for phase in before candidate after; do
@@ -56,13 +56,33 @@ for phase in before candidate after; do
     nonce=$(openssl rand -hex 24)
     echo "$phase $prior $CANDIDATE $(sha256sum < test.pub | cut -d' ' -f1) $nonce" > request
     echo "Booting $phase"
-    timeout 70m qemu-system-x86_64 -nodefaults -display none -no-reboot -accel kvm \
+    # Runner device ACLs can be reset between VM starts. QEMU stays non-root.
+    test "$(id -u)" -ne 0
+    test -c /dev/kvm
+    if ! test -w /dev/kvm; then echo "KVM access changed since previous check"; fi
+    sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+    test -w /dev/kvm
+    launch=()
+    if [[ $(stat -c %G /dev/kvm) == kvm ]] && sudo -n -u "#$(id -u)" -g kvm -- test -w /dev/kvm 2>/dev/null; then
+        launch=(sudo -n -u "#$(id -u)" -g kvm --)
+    fi
+    "${launch[@]}" python3 - <<'PYTHON'
+import fcntl
+import os
+if os.getuid() == 0:
+    raise SystemExit("Runner must be unprivileged")
+with open("/dev/kvm", "rb+", buffering=0) as kvm:
+    if fcntl.ioctl(kvm, 0xAE00, 0) != 12:
+        raise SystemExit("KVM API unavailable")
+PYTHON
+    "${launch[@]}" timeout 70m qemu-system-x86_64 -nodefaults -display none -no-reboot -accel kvm \
         -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on \
         -cpu host -smp 2 -m 8192 -device virtio-rng-pci -device virtio-vga \
         -drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
         -drive if=pflash,unit=1,format=raw,file=vars.fd \
         -drive if=virtio,format=raw,file=disk/guest.raw -nic user,model=virtio-net-pci \
-        -serial null -serial "file:$phase.serial" \
+        -serial null -device virtio-serial-pci \
+        -chardev "file,id=proof,path=$phase.serial" -device virtserialport,chardev=proof,name=org.test.proof \
         -fw_cfg name=opt/io.systemd.credentials/systemd.extra-unit.g.service,file=unit \
         -fw_cfg name=opt/io.systemd.credentials/guest,file=guest.sh \
         -fw_cfg name=opt/io.systemd.credentials/request,file=request \

@@ -25,6 +25,17 @@ class Release(unittest.TestCase):
         self.assertIn(expected, names)
         self.assertIn(f"name={expected},file=unit", script)
 
+    def test_guest_boot_and_trust(self):
+        vm = Path(__file__).with_name("vm.sh").read_text()
+        guest = Path(__file__).with_name("guest.sh").read_text()
+        launch = vm.split('for phase in before candidate after; do', 1)[1]
+        self.assertLess(launch.index('sudo setfacl'), launch.index('qemu-system-x86_64'))
+        self.assertIn("--karg bluetooth.disable_ertm=1", vm)
+        self.assertIn('bash trust "$CREDENTIALS_DIRECTORY/testkey" "$fingerprint"', guest)
+        self.assertIn('name=org.test.proof', vm)
+        self.assertIn('exec 3>/dev/virtio-ports/org.test.proof', guest)
+        self.assertIn('boot_id)" >&3', guest)
+
     def test_cost_scope(self):
         env = dict(GITHUB_REPOSITORY=p.REPO, GITHUB_REF=p.MAIN, GITHUB_SHA=REV,
                    RUNNER_ENVIRONMENT="github-hosted", VISIBILITY="public",
