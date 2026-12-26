@@ -18,16 +18,30 @@ JOBS = {"plan", "build", "public-pull", "sign-test", "vm", "promote"}
 WORKFLOW = p.REPO + "/.github/workflows/version-release.yml@" + p.MAIN
 
 
+def automatic():
+    return p.ENV["GITHUB_EVENT_NAME"] == "workflow_run"
+
+
 def authorize(mode):
     e = p.ENV
     p.guard(e)
-    p.require(e["GITHUB_REF_PROTECTED"] == "true" and e["GITHUB_EVENT_NAME"] == "workflow_dispatch" and e["GITHUB_WORKFLOW_REF"] == WORKFLOW
-              and e["GITHUB_ACTOR"] == e["GITHUB_TRIGGERING_ACTOR"] == "tusx"
-              and e["PROMOTE_STABLE"] == "enabled" and mode in ("verify", "publish"), "owner on main only")
-    p.require(e["RELEASE_KIND"] in KINDS and re.fullmatch("[1-9][0-9]{0,19}", e["BUILD_RUN"]), "bad input")
+    p.require(e["GITHUB_REF_PROTECTED"] == "true" and e["GITHUB_WORKFLOW_REF"] == WORKFLOW
+              and e["PROMOTE_STABLE"] == "enabled" and mode in ("eligible", "verify", "publish"),
+              "protected main with promotion enabled required")
+    p.require(re.fullmatch("[1-9][0-9]{0,19}", e["BUILD_RUN"]), "bad build run")
+    if automatic():
+        p.require(e["AUTO_FOLLOW"] == e["IMAGE_CI"] == "enabled"
+                  and e["BUILD_EVENT"] in ("push", "schedule") and e["RELEASE_KIND"] == "auto"
+                  and e["PUBLISH_VERSION"] == e["IMAGE_DIGEST"] == ""
+                  and (e["GITHUB_RUN_ATTEMPT"] == "1" or e["GITHUB_TRIGGERING_ACTOR"] == "tusx"),
+                  "automatic stable releases disabled or unauthorized")
+        return
+    p.require(e["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+              and e["GITHUB_ACTOR"] == e["GITHUB_TRIGGERING_ACTOR"] == "tusx", "owner dispatch required")
+    p.require(e["RELEASE_KIND"] in KINDS, "bad input")
     p.require(e["RELEASE_KIND"] != "security" or e.get("SECURITY_CHANNEL") == "enabled", "security off")
     p.checked(e["IMAGE_DIGEST"])
-    p.require((mode == "verify" and not e["PUBLISH_VERSION"]) or TAG.fullmatch(e["PUBLISH_VERSION"]),
+    p.require((mode != "publish" and not e["PUBLISH_VERSION"]) or TAG.fullmatch(e["PUBLISH_VERSION"]),
               "exact version required")
 
 
@@ -85,7 +99,7 @@ def next_version(releases, kind, base):
     return f"v{major}.{minor}.{patch + 1}"
 
 
-def successful_run(run_id):
+def successful_run(run_id, *, allow_unchanged=False):
     path = "actions/runs/" + run_id
     run = snapshots.api(path)
     attempt = run["run_attempt"]
@@ -96,25 +110,39 @@ def successful_run(run_id):
               and run["status"] == "completed" and run["conclusion"] == "success"
               and type(attempt) is int and attempt > 0, "expected successful image run on main")
     revision = snapshots.revision(run["head_sha"])
+    if automatic():
+        p.require(run["event"] == p.ENV["BUILD_EVENT"] and str(attempt) == p.ENV["BUILD_ATTEMPT"]
+                  and revision == p.ENV["GITHUB_SHA"] and str(run["id"]) == p.ENV["BUILD_RUN"]
+                  and (attempt == 1 or run["triggering_actor"]["login"] == "tusx"),
+                  "wrong Auto Follow event, attempt or revision")
     p.require(p.same_inputs(revision, p.ENV["GITHUB_SHA"]), "image source changed")
     response = snapshots.api(f"{path}/attempts/{attempt}/jobs?per_page=100")
     jobs = response["jobs"]
     p.require(len(jobs) == response["total_count"], "truncated job evidence")
+    results = {}
     for name in JOBS:
         job, = [j for j in jobs if j["name"] == name]
-        p.require(job["conclusion"] == "success" and job["run_attempt"] == attempt
+        p.require(job["run_attempt"] == attempt
                   and job["head_sha"] == revision and str(job["run_id"]) == run_id,
                   "incomplete image or VM test")
+        results[name] = job["conclusion"]
+    if automatic() and allow_unchanged and results["plan"] == "success" and all(
+            results[name] == "skipped" for name in JOBS - {"plan"}):
+        return None
+    p.require(all(result == "success" for result in results.values()), "incomplete image or VM test")
     return revision, attempt
 
 
-def identity(sha, revision, channel):
+def identity(sha, revision, channel, *, attempt=None):
     data = p.registry(p.IMAGE, sha, anonymous=True)
     p.require(p.digest(data) == sha, "manifest mismatch")
     config = subprocess.check_output(["skopeo", "inspect", "--raw", "--config",
                                       "docker://" + p.IMAGE + "@" + sha], stderr=subprocess.DEVNULL)
     p.require(p.digest(config) == json.loads(data)["config"]["digest"], "config mismatch")
     labels = json.loads(config)["config"]["Labels"]
+    if automatic() or "io.tusx.inputs.run" in labels:
+        p.require(labels.get("io.tusx.inputs.run") == f"{p.ENV['BUILD_RUN']}-{attempt}",
+                  "image does not belong to this run attempt")
     result = {k: labels["io.tusx.inputs." + k] for k in ("channel", "snapshot", "lock")}
     p.require(result["channel"] == channel and labels["org.opencontainers.image.revision"] == revision,
               "wrong channel or source")
@@ -165,22 +193,51 @@ def evidence():
     run, sha, kind = e["BUILD_RUN"], e["IMAGE_DIGEST"], e["RELEASE_KIND"]
     revision, attempt = successful_run(run)
     channel = "security" if kind == "security" else "stable"
-    for tag in (f"test-{run}-{attempt}", channel):
-        raw = p.registry(p.IMAGE, tag, anonymous=True)
-        p.require(raw and p.digest(raw) == sha, "build or published channel digest changed")
-    claims = identity(sha, revision, channel)
+    candidate = p.registry(p.IMAGE, f"test-{run}-{attempt}", anonymous=True)
+    p.require(candidate, "missing candidate")
+    if automatic():
+        sha = p.digest(candidate)
+    published = p.registry(p.IMAGE, channel, anonymous=True)
+    p.require(published and p.digest(candidate) == p.digest(published) == sha, "build or published channel digest changed")
+    claims = identity(sha, revision, channel, attempt=attempt)
     releases = history()
-    p.require(all(r["digest"] != sha for r in releases), "image already released")
+    found = [r for r in releases if r["digest"] == sha]
+    if found:
+        p.require(automatic() and len(found) == 1 and all(found[0][k] == v for k, v in claims.items()),
+                  "image already released")
+        check_latest(found[0])
+        print("Already published", found[0]["version"])
+        return None
     version = next_version(releases, kind, claims["base"])
     p.require(e["PUBLISH_VERSION"] in ("", version), "preview version changed")
     record = dict(claims, version=version, digest=sha, run=run, attempt=attempt, kind=kind)
     return record, releases
 
 
+def check_latest(expected):
+    latest = snapshots.api("releases/latest")
+    p.require(latest["tag_name"] == expected["version"] and latest["author"]["login"] == snapshots.BOT
+              and latest["draft"] is False and latest["prerelease"] is False and expected["channel"] == "stable"
+              and latest["published_at"], "unexpected Latest release")
+    records = re.findall(r"^<!-- tusx-release (.+) -->$", latest["body"].replace("\r\n", "\n"), re.MULTILINE)
+    p.require(len(records) == 1 and json.loads(records[0]) == expected, "Latest evidence mismatch")
+    ref = snapshots.api("git/ref/tags/" + expected["version"])
+    p.require(ref["object"]["sha"] == expected["revision"], "Latest tag changed")
+
+
 def execute(mode):
     authorize(mode)
     p.main_head()
-    record, releases = evidence()
+    if mode == "eligible":
+        if not automatic() or successful_run(p.ENV["BUILD_RUN"], allow_unchanged=True):
+            p.output(ready="true")
+        else:
+            print("Unchanged image. No version to publish.")
+        return
+    evidence_set = evidence()
+    if evidence_set is None:
+        return
+    record, releases = evidence_set
     version = record["version"]
     if mode == "verify":
         lock = verify_image(record["digest"], {k: record[k] for k in ("revision", "channel", "base", "snapshot", "lock")})
@@ -193,13 +250,19 @@ def execute(mode):
         p.output(proof=proof)
         with Path(p.ENV["GITHUB_STEP_SUMMARY"]).open("a") as summary:
             print(f"## Verified {version}\n\n{notes}", file=summary)
-            if not p.ENV["PUBLISH_VERSION"]:
+            if not automatic() and not p.ENV["PUBLISH_VERSION"]:
                 print(f"Preview only. To publish, repeat with the same inputs and `publish_version={version}`.",
                       file=summary)
         return
     p.require(proof == p.checked(p.ENV["VERIFIED_PROOF"]), "verification stale")
     p.main_head()
     snapshots.select(record["snapshot"])  # Recheck the latest hold before reserving a tag.
+    latest = record
+    if record["channel"] == "security":
+        latest = next(r for r in reversed(releases) if r["channel"] == "stable")
+        check_latest(latest)
+    current = p.registry(p.IMAGE, record["channel"], anonymous=True)
+    p.require(current and p.digest(current) == record["digest"], "channel changed before tagging")
     # Reserve a fresh lightweight tag. Never point an existing tag at a different commit.
     ref = "refs/tags/" + version
     result = snapshots.api("git/refs", {"ref": ref, "sha": record["revision"]})
@@ -212,7 +275,8 @@ def execute(mode):
     p.require(release["tag_name"] == version and not release["draft"] and not release["prerelease"]
               and snapshots.api("git/ref/tags/" + version)["object"]["sha"] == record["revision"],
               "inspect release before continuing")
-    print("Published", version, record["digest"])
+    check_latest(latest)
+    print("Published", version, record["digest"], "Latest", latest["version"])
 
 
 if __name__ == "__main__":
