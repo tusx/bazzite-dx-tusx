@@ -28,6 +28,25 @@ failed() {
         state=$(systemctl show "$unit.service" -p ActiveState --value)
         if [[ $state =~ ^[a-z-]+$ ]]; then echo "MARK $unit-$state" >&3; fi
     done
+    # A differential check never overrides the failed production assertion.
+    if [[ $stage == write ]]; then
+        if (
+            other=$(mktemp -d /var/tmp/diagnostic.XXXXXXXX) &&
+            mkdir "$other"/{one,two,union} &&
+            printf first > "$other/one/one" &&
+            printf second > "$other/two/two" &&
+            mergerfs "$other/one:$other/two" "$other/union" &&
+            mountpoint -q "$other/union" &&
+            test "$(cat "$other/union/one" "$other/union/two")" = firstsecond &&
+            touch "$other/union/write" &&
+            { test -f "$other/one/write" || test -f "$other/two/write"; } &&
+            umount "$other/union"
+        ); then
+            echo "MARK disk-backed-probe-passed" >&3
+        else
+            echo "MARK disk-backed-probe-failed" >&3
+        fi
+    fi
     sleep 1
     systemctl --no-block poweroff
     exit 1
@@ -70,6 +89,8 @@ case "$phase" in
         test -e /dev/fuse
         d=$(mktemp -d)
         mkdir "$d"/{one,two,union}
+        if [[ $(stat -f -c %T "$d") == tmpfs ]]; then mark tmpfs; fi
+        if (( $(df -B1 --output=avail "$d" | tail -1) < 4294967295 )); then mark below-reserve; fi
         printf first > "$d/one/one"
         printf second > "$d/two/two"
         mark mount
