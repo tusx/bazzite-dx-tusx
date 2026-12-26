@@ -3,6 +3,13 @@
 # Delivered as a transient credential only in the disposable guest.
 set -euo pipefail
 cd "$CREDENTIALS_DIRECTORY"
+test "$(systemd-detect-virt --vm)" = kvm
+failed() {
+    trap - ERR
+    systemctl --no-block poweroff || true
+    exit 1
+}
+trap failed ERR
 read -r phase prior candidate fingerprint nonce < request
 for _ in {1..30}; do
     if [[ -c /dev/virtio-ports/org.test.proof ]]; then break; fi
@@ -10,7 +17,6 @@ for _ in {1..30}; do
 done
 test -c /dev/virtio-ports/org.test.proof
 exec 3>/dev/virtio-ports/org.test.proof
-test "$(systemd-detect-virt --vm)" = kvm
 test "$(getenforce)" = Enforcing
 mokutil --sb-state | grep -qx 'SecureBoot enabled'
 systemctl is-active --quiet firewalld.service
@@ -35,7 +41,7 @@ case "$phase" in
           .status.booted.image.image.signature == "containerPolicy"' <<< "$status" >/dev/null
         bash check
         test -e /dev/fuse
-        d=$(mktemp -d)
+        d=$(mktemp -d /var/tmp/diagnostic.XXXXXXXX)
         mkdir "$d"/{one,two,union}
         printf first > "$d/one/one"
         printf second > "$d/two/two"
@@ -51,7 +57,9 @@ case "$phase" in
         test "$booted" = "$prior"
         jq -e --arg c "$candidate" '.status.rollback.image.imageDigest == $c' <<< "$status" >/dev/null
         ;;
-    *) exit 1 ;;
+    *) failed ;;
 esac
-printf 'PASS %s %s %s %s\n' "$nonce" "$phase" "$booted" "$(cat /proc/sys/kernel/random/boot_id)" >&3
+boot_id=$(cat /proc/sys/kernel/random/boot_id)
+[[ $boot_id =~ ^[0-9a-f-]{36}$ ]]
+printf 'PASS %s %s %s %s\n' "$nonce" "$phase" "$booted" "$boot_id" >&3
 systemctl --no-block poweroff
