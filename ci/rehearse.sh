@@ -11,7 +11,7 @@ fail() {
     trap - ERR
     echo "::error::Failure in $section at line $1"
     if [[ -f $work/current.log ]]; then
-        grep -Eio 'no space left on device|permission denied|operation not permitted|no such file or directory|not a block device|no matching signatures|signature verification failed|no signature|untrusted|unsupported|invalid argument|unknown flag|failed to [a-z]+|error [a-z]+|exit status [0-9]+|bad request|certificate signed by unknown authority|connection refused|not found|timed out|read-only file system|not a valid|not bootable|loop device|not enough free space|status code [0-9]+|bad gateway|no such host|not supported|invalid reference format|error: [a-zA-Z]+|unexpected argument' "$work/current.log" | tail -12 || true
+        grep -Eio 'no space left on device|permission denied|operation not permitted|no such file or directory|not a block device|no matching signatures|signature verification failed|no signature|untrusted|unsupported|invalid argument|unknown flag|failed to initialize kvm|could not access kvm kernel module|failed to [a-z]+|error [a-z]+|exit status [0-9]+|bad request|certificate signed by unknown authority|connection refused|not found|timed out|read-only file system|not a valid|not bootable|loop device|not enough free space|status code [0-9]+|bad gateway|no such host|not supported|invalid reference format|error: [a-zA-Z]+|unexpected argument' "$work/current.log" | tail -12 || true
     fi
     exit 1
 }
@@ -142,7 +142,26 @@ for phase in base first update second rollback; do
     step "boot-$phase"
     nonce=$(openssl rand -hex 16)
     echo "$phase $expected $a $b $(sha256sum < cosign.pub | cut -d' ' -f1) $nonce $persist" > request
-    timeout 18m qemu-system-x86_64 -nodefaults -display none -no-reboot -accel kvm \
+    # Runner device ACLs can be reset between VM starts. QEMU stays non-root.
+    test "$(id -u)" -ne 0
+    test -c /dev/kvm
+    if ! test -w /dev/kvm; then echo "KVM access changed since previous check"; fi
+    sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+    test -w /dev/kvm
+    launch=()
+    if [[ $(stat -c %G /dev/kvm) == kvm ]] && sudo -n -u "#$(id -u)" -g kvm -- test -w /dev/kvm 2>/dev/null; then
+        launch=(sudo -n -u "#$(id -u)" -g kvm --)
+    fi
+    "${launch[@]}" python3 - <<'PYTHON'
+import fcntl
+import os
+if os.getuid() == 0:
+    raise SystemExit("Runner must be unprivileged")
+with open("/dev/kvm", "rb+", buffering=0) as kvm:
+    if fcntl.ioctl(kvm, 0xAE00, 0) != 12:
+        raise SystemExit("KVM API unavailable")
+PYTHON
+    "${launch[@]}" timeout 18m qemu-system-x86_64 -nodefaults -display none -no-reboot -accel kvm \
         -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on \
         -cpu host -smp 2 -m 8192 -device virtio-rng-pci -device virtio-vga \
         -drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
@@ -177,7 +196,10 @@ for phase in base first update second rollback; do
             exit 1
         fi
     done
-    wait "$vm"
+    if ! wait "$vm"; then
+        if ! test -w /dev/kvm; then echo "KVM access lost"; fi
+        fail "$LINENO"
+    fi
     events
     echo "Serial bytes $(wc -c < "$phase.serial")"
     grep -Eio "security violation|kernel panic|emergency mode|watchdog|shutdown|powering off|rebooting|restarting system|power down|systemd-shutdown|failed to start g.service|g.service: [a-z]+|systemd-coredump|oom-kill" "$phase.console" | tail -12 || true
