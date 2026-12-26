@@ -1,0 +1,17 @@
+# GitHub's optional Generate release notes button groups merged pull requests.
+changelog:
+  categories:
+    - title: Security and recovery
+      labels: [security, rollback]
+    - title: Upstream and package updates
+      labels: [upstream, dependencies, packages]
+    - title: Bug fixes
+      labels: [bug]
+    - title: Features and accessibility
+      labels: [enhancement, accessibility]
+    - title: Build and release automation
+      labels: [ci, workflows]
+    - title: Documentation
+      labels: [documentation]
+    - title: Other changes
+      labels: ['*']

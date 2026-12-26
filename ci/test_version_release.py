@@ -59,7 +59,8 @@ class Versions(unittest.TestCase):
         with patch.object(v, "pages", side_effect=[tags, [row]]):
             self.assertEqual(v.history(), [PREV])
         for refs, records in (([], [row]), (tags, []), (tags, [dict(row, body="")]),
-                              (tags, [dict(row, author={"login": "other"})]), (tags, [row, row])):
+                              (tags, [dict(row, author={"login": "other"})]), (tags, [row, row]),
+                              (tags, [dict(row, body=row["body"] * 2)])):
             with patch.object(v, "pages", side_effect=[refs, records]), self.assertRaises(ValueError):
                 v.history()
 
@@ -187,9 +188,12 @@ class Gate(unittest.TestCase):
         self.assertFalse(self.writes)
 
     def test_preview_and_publish_never_write_a_channel(self):
-        with patch.object(p, "registry", return_value=IMAGE) as registry, patch.object(v, "history", return_value=[]), \
-                patch.object(v, "identity", return_value=CLAIMS), patch.object(v, "verify_image"), \
-                patch.object(v.snapshots, "select", return_value=("main", {})), patch.object(v.dx, "allow_build"), \
+        lock = v.snapshots.parse(v.snapshots.LOCK.read_text())
+        claims = dict(CLAIMS, base=lock["base"], lock=p.digest(v.encode(lock).encode()))
+        with patch.object(v.release_notes, "dx_version", return_value="DX version"), \
+                patch.object(p, "registry", return_value=IMAGE) as registry, patch.object(v, "history", return_value=[]), \
+                patch.object(v, "identity", return_value=claims), patch.object(v, "verify_image", return_value=lock), \
+                patch.object(v.snapshots, "select", return_value=("main", lock)), patch.object(v.dx, "allow_build"), \
                 patch.object(p, "output") as output:
             v.execute("verify")
             self.assertIn("v1.0.0", (self.folder / "summary").read_text())
@@ -199,7 +203,13 @@ class Gate(unittest.TestCase):
                 v.execute("publish")
             self.assertFalse(self.writes)
             p.ENV.update(VERIFIED_PROOF=output.call_args.kwargs["proof"])
+            with patch.object(v.release_notes, "render", return_value="different notes"), self.assertRaises(ValueError):
+                v.execute("publish")
+            self.assertFalse(self.writes)
             v.execute("publish")
+            body = self.writes[1][1]["body"]
+            self.assertIn(body.split("<!-- tusx-release")[0].strip(), (self.folder / "summary").read_text())
+            self.assertIn("syncthing", body)
             self.assertEqual([k for k, _ in self.writes], ["git/refs", "releases"])
             self.assertEqual(self.writes[0][1], {"ref": "refs/tags/v1.0.0", "sha": SHA})
             self.assertIn(DIGEST, self.writes[1][1]["body"])

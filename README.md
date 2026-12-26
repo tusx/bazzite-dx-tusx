@@ -195,6 +195,17 @@ ambiguous replacement needs manual review. Only pinned inputs enter
    runs before planning and again after VM tests. A moving `latest` head
    invalidates the pending release. An explicit SHA remains fixed.
 
+### Pause or retire upstream sync
+
+**Maintain package snapshots** is a [separate workflow](https://github.com/tusx/bazzite-dx-tusx/actions/workflows/propose-inputs.yml). Disabling it also pauses Fedora advisory checks in maintenance, manual package edits and DX rollback or resume dispatches. The image, version and emergency rollback workflows remain independent. Already published images and installed update timers stay in place.
+
+- **Freeze only DX** in **Settings → Secrets and variables → Actions → Variables** by setting `FOLLOW_DX=disabled`. RPM maintenance continues. Delete that variable or set it to `enabled` to track compatible DX releases again. A recorded DX rollback hold still requires explicit resume.
+- **Pause all sync** under **Actions → Maintain package snapshots → … → Disable workflow**. If image Auto Follow is enabled, disable it separately to stop automatic image builds.
+- **Stop a running sync** by opening that run and choosing [Cancel workflow](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/cancel-a-workflow-run). Check queued runs and the latest `packages` SHA afterward. Cancellation cannot undo a completed commit.
+- **Restart sync** from the same workflow page with [Enable workflow](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows). Review the variables and package head before the next schedule or manual run.
+- **Delete a run** with the run's **… → [Delete workflow run](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/delete-a-workflow-run)** only when eligible and no longer needed. This removes evidence and leaves the schedule in place. Retain every run needed for versioning and recovery.
+- **Retire the bot permanently** by disabling it first. Have the collaborator open **Code → .github → workflows → propose-inputs.yml → … → [Delete file](https://docs.github.com/en/repositories/working-with-files/managing-files/deleting-files-in-a-repository)** on a new branch and submit an owner-reviewed PR. Review workflow-dependent tests and docs in that PR. Preserve the `packages` history and signing records for verification and recovery. Restoring the workflow later requires another reviewed change.
+
 ### Roll back a DX update
 
 Use this for a regression in the current `packages` base. It restores

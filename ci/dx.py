@@ -73,15 +73,20 @@ def validate():
                   "resume requires tracking and no incident pause")
 
 
-def metadata(base, fedora):
-    """Bind version and platform to the signed image, including the config bytes."""
-    sha = p.upstream(p.checked(base))
+def config_by_digest(sha):
+    """Read immutable DX labels for an already authenticated manifest digest."""
+    p.checked(sha)
     manifest = p.registry(p.BASE, sha)
     p.require(p.digest(manifest) == sha, "DX manifest changed")
     raw = subprocess.check_output(["skopeo", "inspect", "--raw", "--config", "docker://" + p.BASE + "@" + sha],
                                   stderr=subprocess.DEVNULL)
     p.require(p.digest(raw) == json.loads(manifest)["config"]["digest"], "DX config changed")
-    config = json.loads(raw)
+    return json.loads(raw)
+
+
+def metadata(base, fedora):
+    """Bind version and platform to the signed image, including the config bytes."""
+    config = config_by_digest(p.upstream(p.checked(base)))
     labels = config["config"]["Labels"]
     version = re.fullmatch(r"([0-9]{2})\.([0-9]{8})(?:\.([0-9]{1,5}))?", labels["org.opencontainers.image.version"])
     p.require(version and version[1] == fedora and config["os"] == "linux" and config["architecture"] == "amd64"

@@ -29,6 +29,24 @@ After launch, `auto` selects an upstream increment for a newer stable base or a 
 
 If the tag is created but release creation fails, inspect both objects before retrying. The workflow refuses to reuse an existing tag or rewrite release history. Preserve the machine-readable comment in each release. Do not edit a release into a different build.
 
+## Review or customize release notes
+
+The [editable Markdown template](.github/release-template.md) controls both the read-only preview and the published notes. The first version lists the initial custom packages. Later versions compare the last **numbered** release across both channels, naming the previous channel. The version rules above still compare upstream direction against stable.
+
+- The workflow rechecks the previous production signature, build provenance and exact lock at its recorded commit. Keep that image, DX manifest and config, evidence and lock available. Missing or inconsistent evidence blocks publication. A rejected image can supply a historical comparison without becoming eligible for a new release.
+- Review the DX build and digest, RPM epoch, version, release and architecture, mergerfs pin, changed checksums and group policy. The package table covers custom additions. Consult upstream for details of changes inside DX. Use **Previous lock** and **Current lock** to inspect the full files.
+- **Compare source changes** appears only when the image source revision changed. A package update can use the same main revision as the previous release. The verification section identifies the tested digest, source, snapshot, lock and build attempt.
+
+### Edit the default layout
+
+Before the next build, open **Code → .github → release-template.md → Edit this file**. Edit the prose, headings or order. Keep each double-braced field exactly once. Leave the hidden release record to the workflow. Use a new branch and an owner-reviewed PR. After merge, use the new source revision for the build. Run **Version a tested image** with the publication field empty to check the layout. The publication job checks that the notes match its verification job before it creates a tag.
+
+### Add context to one version
+
+1. Open the template and choose **Raw** to copy the Markdown into a local draft. Use the preview in the workflow summary to fill the fields. Add user-visible changes, known issues and recovery advice only when confirmed. Keep secrets and personal details out of all drafts and public notes.
+2. For a PR list, use **Releases → Draft a new release**, select the proposed tag, intended target commit and previous tag, then choose **Generate release notes**. Copy the relevant items and discard the unsaved form. Never save a competing draft, reserve a tag or publish from this form. [GitHub's generator](https://docs.github.com/en/repositories/releasing-projects-on-github/automatically-generated-release-notes) groups PRs by [label rules](.github/release.yml). Use existing labels such as `bug`, `enhancement`, `accessibility` and `documentation`. Unmatched PRs appear under **Other changes**. The generator cannot infer package-only differences.
+3. Publish through the verified workflow above. In **Releases**, find the version, click the pencil, add your reviewed context to the visible notes and click **Update release**. Keep the tag, channel, evidence and single hidden `tusx-release` comment intact. Review the [editing instructions](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository) before changing published notes.
+
 ## Upstream regression
 
-Pause automatic delivery and follow the [upstream recovery instructions](README.md). A recipe rollback updates the next build. It does not change a published tag or replace an installed deployment. For an emergency move of stable use **Security rollback** only after verifying the earlier signed digest. That operation does not allocate a version. For a fresh corrective build on an older base use `rollback`. Publish a new version instead of moving an existing Git tag.
+Pause automatic delivery and follow the [upstream recovery instructions](README.md#roll-back-a-dx-update). A recipe rollback updates the next build. It does not change a published tag or replace an installed deployment. For an emergency move of stable use **Security rollback** only after verifying the earlier signed digest. That operation does not allocate a version. For a fresh corrective build on an older base use `rollback`. Publish a new version instead of moving an existing Git tag.

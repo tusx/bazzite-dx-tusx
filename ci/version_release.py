@@ -9,6 +9,7 @@ import sys
 import pipeline as p
 import snapshots
 import dx
+import release_notes
 from build_files.inputs import encode
 
 TAG = re.compile(r"v([1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -45,9 +46,9 @@ def history():
             continue
         p.require(tag in tags and tag not in releases and row["author"]["login"] == snapshots.BOT
                   and not row["draft"] and not row["prerelease"], "unexpected release or pending tag")
-        match = re.search(r"^<!-- tusx-release (.+) -->$", row["body"].replace("\r\n", "\n"), re.MULTILINE)
-        p.require(match, "release evidence missing")
-        record = json.loads(match[1])
+        matches = re.findall(r"^<!-- tusx-release (.+) -->$", row["body"].replace("\r\n", "\n"), re.MULTILINE)
+        p.require(len(matches) == 1, "missing or ambiguous release evidence")
+        record = json.loads(matches[0])
         p.require(record["revision"] == tags[tag] and record["version"] == tag
                   and record["channel"] in ("stable", "security"), "inconsistent release")
         p.checked(record["digest"])
@@ -152,6 +153,7 @@ def verify_image(sha, claims):
               and lock["base"] == claims["base"], "wrong package snapshot")
     p.upstream(claims["base"])
     advisory.verify(lock)
+    return lock
 
 
 def canonical(record):
@@ -175,29 +177,22 @@ def evidence():
     return record, releases
 
 
-def notes(record):
-    return (f"Verified **{record['channel']}** image for x86-64.\n\n"
-            f"- Image `{p.IMAGE}@{record['digest']}`\n"
-            f"- Bazzite DX base `{record['base']}`\n"
-            f"- Source `{record['revision']}`\n"
-            f"- Package snapshot `{record['snapshot']}` with lock `{record['lock']}`\n"
-            f"- [Build, VM update and rollback](https://github.com/{p.REPO}/actions/runs/{record['run']}"
-            f"/attempts/{record['attempt']})\n"
-            f"- [Installation and recovery](https://github.com/{p.REPO}/blob/{record['revision']}/README.md)\n")
-
-
 def execute(mode):
     authorize(mode)
     p.main_head()
     record, releases = evidence()
-    proof = p.digest(canonical([record, releases]).encode())
     version = record["version"]
     if mode == "verify":
-        verify_image(record["digest"], {k: record[k] for k in ("revision", "channel", "base", "snapshot", "lock")})
+        lock = verify_image(record["digest"], {k: record[k] for k in ("revision", "channel", "base", "snapshot", "lock")})
         verify_direction(releases, record)
+    else:
+        _, lock = snapshots.select(record["snapshot"])
+    notes = release_notes.render(record, releases, lock, verify=mode == "verify")
+    proof = p.digest(canonical([record, releases, notes]).encode())
+    if mode == "verify":
         p.output(proof=proof)
         with Path(p.ENV["GITHUB_STEP_SUMMARY"]).open("a") as summary:
-            print(f"## Verified {version}\n\n{notes(record)}", file=summary)
+            print(f"## Verified {version}\n\n{notes}", file=summary)
             if not p.ENV["PUBLISH_VERSION"]:
                 print(f"Preview only. To publish, repeat with the same inputs and `publish_version={version}`.",
                       file=summary)
@@ -211,7 +206,7 @@ def execute(mode):
     p.require(result["ref"] == ref and result["object"]["sha"] == record["revision"], "tag mismatch")
     release = snapshots.api("releases", {
         "tag_name": version, "target_commitish": record["revision"], "name": "Bazzite DX TUSX " + version,
-        "body": notes(record) + f"\n<!-- tusx-release {canonical(record)} -->",
+        "body": notes + f"\n<!-- tusx-release {canonical(record)} -->",
         "draft": False, "prerelease": False, "make_latest": "true" if record["channel"] == "stable" else "false",
     })
     p.require(release["tag_name"] == version and not release["draft"] and not release["prerelease"]
