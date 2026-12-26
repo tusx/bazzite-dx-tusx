@@ -17,6 +17,10 @@ on:
         default: false
   push:
     branches: [main]
+    # Keep this exact list in sync with NON_BUILD_PATHS in ci/pipeline.py.
+    paths-ignore:
+      - '.github/CODEOWNERS'
+      - 'README.md'
   schedule:
     - cron: '27 6 * * *'
 
@@ -47,7 +51,12 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 ci/pipeline.py guard
+      - &room
+        id: room
+        name: Check free space before runner cleanup
+        run: python3 ci/pipeline.py space
       - &space
+        if: steps.room.outputs.cleanup == 'true'
         uses: ublue-os/remove-unwanted-software@695eb75bc387dbcd9685a8e72d23439d8686cba6
       - run: bash ci/capacity.sh
 
@@ -56,6 +65,7 @@ jobs:
       github.repository == 'tusx/bazzite-dx-tusx' &&
       github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' &&
       vars.ZERO_SPEND_CONFIRMED == 'true' && vars.IMAGE_CI == 'enabled' &&
+      (github.event_name == 'workflow_dispatch' || vars.PROMOTE_STABLE != 'paused') &&
       (github.event_name != 'workflow_dispatch' || !inputs.capacity_only)
     runs-on: ubuntu-26.04
     timeout-minutes: 8
@@ -69,7 +79,7 @@ jobs:
     steps:
       - *checkout
       - run: python3 ci/pipeline.py guard
-      - run: python3 -B ci/test_pipeline.py
+      - run: python3 -B -m unittest discover -s ci
       - &setup
         env:
           TEST_PUBLIC_B64: ${{ secrets.TEST_PUBLIC_B64 }}
@@ -97,6 +107,7 @@ jobs:
     steps:
       - *checkout
       - *setup
+      - *room
       - *space
       - name: Build from verified digest
         run: |
@@ -198,6 +209,7 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: python3 ci/pipeline.py validate
+      - *room
       - *space
       - run: bash ci/capacity.sh
       - id: boot

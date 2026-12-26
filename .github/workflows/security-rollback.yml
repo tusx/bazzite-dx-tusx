@@ -1,0 +1,78 @@
+name: Security rollback
+on:
+  workflow_dispatch:
+    inputs:
+      expected_bad:
+        description: Confirm the full current affected stable digest (sha256 and 64 hex digits)
+        type: string
+        required: true
+      known_good:
+        description: Confirm the full earlier known-good release digest after checking affected versions
+        type: string
+        required: true
+      apply:
+        description: Move stable to this release while PROMOTE_STABLE is paused
+        type: boolean
+        default: false
+
+permissions: {}
+concurrency:
+  group: image-release
+  cancel-in-progress: false
+
+env:
+  VISIBILITY: ${{ github.event.repository.visibility }}
+  ZERO_SPEND_CONFIRMED: ${{ vars.ZERO_SPEND_CONFIRMED }}
+  OLD: ${{ inputs.expected_bad }}
+  CANDIDATE: ${{ inputs.known_good }}
+  APPLY_ROLLBACK: ${{ inputs.apply }}
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'tusx/bazzite-dx-tusx' && github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/main' && vars.ZERO_SPEND_CONFIRMED == 'true' &&
+      github.actor == 'tusx' && github.triggering_actor == 'tusx'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
+      packages: read
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 ci/pipeline.py guard
+      - run: python3 -B ci/test_rollback.py
+      - &setup
+        env:
+          RELEASE_PUBLIC_B64: ${{ secrets.RELEASE_PUBLIC_B64 }}
+        run: bash ci/setup.sh release-only
+      - name: Verify both releases without changing any tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTE_STABLE: ${{ vars.PROMOTE_STABLE }}
+        run: python3 ci/rollback.py check
+
+  restore:
+    needs: verify
+    if: >-
+      success() && inputs.apply && vars.PROMOTE_STABLE == 'paused' &&
+      github.ref == 'refs/heads/main' && github.actor == 'tusx' && github.triggering_actor == 'tusx'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      attestations: read
+      packages: write
+    steps:
+      - *checkout
+      - *setup
+      - name: Revalidate both digests and restore the earlier stable manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTE_STABLE: ${{ vars.PROMOTE_STABLE }}
+        run: python3 ci/rollback.py apply

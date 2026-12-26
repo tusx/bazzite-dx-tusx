@@ -47,7 +47,7 @@ branches, unreviewed changes and unauthorized deployments.
 3. After the one-time billing and public-runner checks, set repository
    variable `ZERO_SPEND_CONFIRMED=true`. Leave `IMAGE_CI` and
    `PROMOTE_STABLE` unset. Dispatch the default capacity-only job on main.
-   This probes KVM, RAM and disk after ephemeral runner cleanup. It needs
+   This checks KVM, RAM and disk after any needed runner cleanup. It needs
    no signing secrets, builds nothing and cannot publish. Only the owner
    can enforce billing limits. Revoke the confirmation if terms change.
 4. After signing setup, set `IMAGE_CI=enabled`. Dispatch with
@@ -64,11 +64,35 @@ branches, unreviewed changes and unauthorized deployments.
    release needs another full initial dispatch with `allow_release=true`.
    Scheduled and main push jobs then promote automatically after all
    checks pass. Manual runs require explicit release permission each time.
-   Existing stable signatures are mandatory after bootstrap. Identical
-   source revision and base digest skip the build. No calendar renewal
-   is required. GitHub can [disable the schedule after 60 inactive days](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows).
+   Existing stable signatures are mandatory after bootstrap. No calendar
+   renewal is required. GitHub can [disable the schedule after 60 inactive days](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows).
    Re-enable it if that happens. Update pinned inputs when dependencies or
    roots change.
+
+### When the image rebuilds
+
+A push changing only `.github/CODEOWNERS`, the root `README.md`, or both
+skips the workflow. Every other path counts, including license files,
+`NOTICE`, scripts, workflows and new files. Mixed pushes still run the
+planner. Keep these two exceptions aligned with the workflow if the
+build context changes.
+
+Daily and manual image checks still verify the upstream digest and the
+stable release signature. The planner verifies the base and source
+revision labels against the signed claims before comparing trees. An
+unchanged base and identical source revision skip the build immediately.
+For a different revision, the planner fetches just the signed commit
+from the public repository and compares both committed trees. Changes
+limited to the same two paths also skip the build. Stable retains its
+original signed revision and provenance. Use that revision for verification.
+
+A changed upstream digest, other source differences, incomplete labels
+or unavailable Git history request a full build. A failed signature or
+claim check stops the run. The final freshness check still requires the
+exact main revision, so even a documentation merge during a build can
+block promotion. The next scheduled plan rechecks the outstanding changes.
+
+### Release verification
 
 The workflow checks upstream signatures and transparency log proofs with
 Cosign and builds from the exact digest in a fresh allowlisted context.
@@ -83,8 +107,10 @@ The guest checks enforcing SELinux, the update timer, firewall and display
 manager. It also exercises a temporary mergerfs mount on the candidate.
 Failure to boot, a timeout or a missing check blocks release. This tests
 virtual hardware only. The VM needs KVM, 8 GiB guest RAM, 10 GiB available RAM and 44 GiB
-free on the ephemeral runner after template cleanup. The build checks for
-32 GiB. Standard runner capacity is not guaranteed.
+free on the ephemeral runner. The build checks for 32 GiB. Runners skip
+template cleanup when each checked location (workspace, temporary storage
+and container storage) has at least 80 GiB free. Capacity checks still run.
+Standard runner capacity is not guaranteed.
 
 Only after VM success can the release job recheck the source, upstream,
 prior digest, test signature and workflow-bound provenance, sign the
@@ -135,9 +161,85 @@ before an approved reboot. A rollback changes deployment order and can
 discard a pending update. Resolve or withdraw a faulty release before
 automatic updates re-stage it. Retain the pinned known-good deployment.
 
+## Emergency security rollback
+
+Use this for a vulnerable package or image when the release key, GitHub
+account, workflow and registry are still trusted. It moves the public
+`stable` tag to a retained release. It does not delete images, rebuild
+packages, revoke old signatures, reboot hosts or undo data changes.
+If the signing key, CI or a live host might be compromised, isolate it,
+preserve evidence and recover from trusted media. Rotate affected keys
+and credentials from a clean system and re-establish trust independently.
+
+### Restore the public channel
+
+1. Set the repository variable `PROMOTE_STABLE=paused`. Leave it paused
+   through remediation. This blocks automatic push and scheduled plans
+   and prevents normal promotion. Manual capacity checks and candidate
+   verification remain available. Review pending and running release
+   jobs first. A variable change does not stop an existing job.
+2. Record the affected stable digest and select an earlier known-good
+   digest from successful release records. Check the exact component
+   versions against trusted advisories, including Fedora RPM builds,
+   the upstream base and the pinned mergerfs distribution. A signature
+   establishes origin. Review safety separately. If no suitable prior
+   release exists, keep the hold and prepare a corrected build.
+3. As the repository owner, dispatch **Security rollback** on `main`.
+   Enter the complete `sha256:` digests in `expected_bad` and `known_good`.
+   Leave `apply` off for the read-only check. Both manifests must match
+   their release-key signatures, signed base and revision claims and
+   hosted GitHub build provenance from this repository's image workflow
+   on main. The target must have an earlier build timestamp. Tags,
+   candidate-only signatures and unrelated repositories do not qualify.
+4. After reviewing the check, dispatch again with the same digests and
+   `apply` on. Only the owner may start or rerun recovery. The write job
+   uses the release environment and shares the image release concurrency
+   group. It rechecks both releases, main, the job's pause setting and
+   current stable before copying the verified manifest. It checks the
+   resulting digest anonymously. No signing keys are used.
+5. Verify stable independently after any write attempt, including a
+   timeout. GitHub supplies variables to jobs and the tag update sends
+   `If-Match`. Do not rely on live variable refresh or atomic registry
+   enforcement. Keep the hold unchanged and exclude other tag writers.
+   Use a fresh dispatch after changes. Keep the release records, keys
+   for public verification, attestations and manifests available.
+
+### Recover a machine that already booted the affected release
+
+Keep the host offline during recovery where possible. On a trusted
+system check `bootc status --json` for booted, staged and rollback digests.
+Hold `uupd.timer` and any other automatic OS updater before proceeding.
+Record its prior state first. With approval, use
+`sudo systemctl mask --now uupd.timer`. Check running updates separately. Never
+interrupt an active deployment transaction.
+
+Verify the chosen digest and its original release revision as described
+above. If the rollback entry is that exact verified deployment, use
+`sudo bootc rollback` and inspect the boot order before an approved
+reboot. Otherwise use the signed switch procedure with
+`"$image@$digest"` and `--enforce-container-sigpolicy`, checking the
+staged digest before rebooting. Keep Secure Boot and SELinux enforcing.
+An older stable tag alone may not trigger an automatic downgrade.
+
+Confirm the booted digest, policy, services and package versions after
+reboot. On a trusted host, use `rpm -q` with the affected package names
+and compare the installed builds with the fixed versions in the advisory.
+For bundled software such as mergerfs, verify the pinned archive and
+checksum in the release revision's `ci/context.sh`. A rollback can restore an earlier `/etc`, including timer settings.
+Recheck the hold before reconnecting. Persistent data, containers,
+Flatpaks and application state need separate assessment.
+
+Fix the affected inputs and verify the replacement versions and VM
+results with promotion paused. After review, re-enable promotion with
+`PROMOTE_STABLE=enabled` and put the corrected build through the full
+release process. Verify the promoted digest before resuming signed
+`:stable` tracking. Restore the intended updater settings and confirm
+the timer is enabled and active. A digest-pinned host needs an explicit
+switch back to the channel.
+
 ## Development
 
-Run `python3 -B ci/test_pipeline.py`, ShellCheck on the shell sources and
-actionlint on the workflow. These are control and syntax checks. Boot
+Run `python3 -B -m unittest discover -s ci`, ShellCheck on the shell sources
+and actionlint on both workflows. These are control and syntax checks. Boot
 evidence comes only from the VM job. See [NOTICE](NOTICE), [GPLv3](LICENSE)
 and [Apache-2.0](LICENSE.Apache-2.0) for attribution and terms.

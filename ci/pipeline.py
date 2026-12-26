@@ -19,6 +19,10 @@ BASE = "ghcr.io/ublue-os/bazzite-dx"
 MAIN = "refs/heads/main"
 WORKFLOW = REPO + "/.github/workflows/image.yml"
 MEDIA = "application/vnd.oci.image.manifest.v1+json"
+REVISION = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+DIGEST = re.compile("sha256:[0-9a-f]{64}")
+# Exact exceptions shared with the push filter. Every other path counts.
+NON_BUILD_PATHS = {b".github/CODEOWNERS", b"README.md"}
 ENV = os.environ
 SIGNER = ENV.pop("COSIGN_PRIVATE_KEY", "")
 
@@ -33,7 +37,7 @@ def digest(data):
 
 
 def checked(value):
-    require(re.fullmatch("sha256:[0-9a-f]{64}", value), "invalid digest")
+    require(DIGEST.fullmatch(value), "invalid digest")
     return value
 
 
@@ -41,7 +45,7 @@ def guard(e):
     require(e["GITHUB_REPOSITORY"] == REPO and e["GITHUB_REF"] == MAIN and
             e["RUNNER_ENVIRONMENT"] == "github-hosted" and e["VISIBILITY"] == "public"
             and e["RUNNER_ARCH"] == "X64" and e["GITHUB_ACTIONS"] == "true", "runner or repository")
-    require(re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", e["GITHUB_SHA"]), "revision")
+    require(REVISION.fullmatch(e["GITHUB_SHA"]), "revision")
     require(e.get("ZERO_SPEND_CONFIRMED") == "true", "zero-spend setup required")
 
 
@@ -50,7 +54,7 @@ def fetch(request):
         return response.read()
 
 
-def registry(image, ref, body=None, *, anonymous=False):
+def registry(image, ref, body=None, *, anonymous=False, if_match=None):
     name = image.removeprefix("ghcr.io/")
     scope = "pull" if body is None else "pull,push"
     query = urllib.parse.urlencode(dict(service="ghcr.io", scope=f"repository:{name}:{scope}"))
@@ -67,6 +71,9 @@ def registry(image, ref, body=None, *, anonymous=False):
     if body is not None:
         require(image == IMAGE and ref == "stable" and digest(body) == checked(ENV["CANDIDATE"]),
                 "unexpected manifest write")
+        if if_match is not None:
+            require(checked(if_match) == ENV["OLD"], "wrong precondition")
+            request.add_header("If-Match", f'"{if_match}"')
         if not ENV["OLD"]:
             require(bootstrap(), "bootstrap required")
             request.add_header("If-None-Match", "*")
@@ -130,9 +137,47 @@ def claims():
     return {"base": checked(ENV["BASE_SHA"]), "revision": ENV["GITHUB_SHA"]}
 
 
-def current(labels, base, revision):
-    return (labels.get("org.opencontainers.image.base.digest") == base and
-            labels.get("org.opencontainers.image.revision") == revision)
+def same_inputs(released, head):
+    """Compare committed trees, including file modes and both sides of renames."""
+    if released == head:
+        return True
+
+    def git(*args):
+        return subprocess.check_output(["git", "--no-replace-objects", *args],
+                                       stderr=subprocess.DEVNULL, timeout=45)
+
+    try:
+        # Checkout is shallow. Fetch only the already authenticated commit,
+        # without updating refs or checking out old code.
+        git("fetch", "--quiet", "--depth=1", "--no-tags", "--no-write-fetch-head",
+            "https://github.com/" + REPO + ".git", released)
+        if git("cat-file", "-t", released).strip() != b"commit":
+            return False
+        changed = git("diff-tree", "-r", "--no-commit-id", "--name-only", "-z",
+                      "--no-renames", "--ignore-submodules=none", released, head, "--")
+    except (subprocess.SubprocessError, OSError):
+        print("Released tree unavailable, requesting full validation")
+        return False
+    return all(path in NON_BUILD_PATHS for path in changed.split(b"\0") if path)
+
+
+def current(old, labels, base, head):
+    released = labels.get("org.opencontainers.image.revision")
+    previous_base = labels.get("org.opencontainers.image.base.digest")
+    if not (isinstance(released, str) and len(released) == len(head)
+            and REVISION.fullmatch(released)
+            and isinstance(previous_base, str) and DIGEST.fullmatch(previous_base)):
+        print("Incomplete release labels, requesting full validation")
+        return False
+    # Bind both labels to the same signed stable digest before using either.
+    verify(IMAGE, old, "release.pub", {"base": previous_base, "revision": released})
+    return previous_base == base and same_inputs(released, head)
+
+
+def space():
+    free = min(shutil.disk_usage(path).free for path in ("/var/lib", ENV["RUNNER_TEMP"], "."))
+    print("Minimum free runner bytes before cleanup", free)
+    output(cleanup="true" if free < 80 * 1024**3 else "false")
 
 
 def output(**values):
@@ -146,9 +191,9 @@ def plan():
     if old:
         config = json.loads(subprocess.check_output(
             ["skopeo", "inspect", "--config", "docker://" + IMAGE + "@" + old]))
-        if current(config["config"]["Labels"], base, ENV["GITHUB_SHA"]):
-            verify(IMAGE, old, "release.pub", {"base": base, "revision": ENV["GITHUB_SHA"]})
-            print("Signed stable has identical inputs")
+        labels = config["config"].get("Labels") or {}
+        if current(old, labels, base, ENV["GITHUB_SHA"]):
+            print("Signed stable has identical build inputs at", labels["org.opencontainers.image.revision"])
             output(changed="false")
             return
     output(changed="true", base=base, old=old)
@@ -187,8 +232,12 @@ def public_gate():
 
 
 def provenance():
-    subprocess.run(["gh", "attestation", "verify", "oci://" + candidate(), "--repo", REPO,
-                    "--signer-workflow", WORKFLOW, "--source-digest", ENV["GITHUB_SHA"],
+    verify_provenance(ENV["CANDIDATE"], ENV["GITHUB_SHA"])
+
+
+def verify_provenance(sha, revision):
+    subprocess.run(["gh", "attestation", "verify", "oci://" + IMAGE + "@" + checked(sha), "--repo", REPO,
+                    "--signer-workflow", WORKFLOW, "--source-digest", revision,
                     "--source-ref", MAIN, "--deny-self-hosted-runners",
                     "--predicate-type", "https://slsa.dev/provenance/v1"], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -249,6 +298,8 @@ def main():
     command = sys.argv[1]
     if command == "guard":
         print("Public hosted runner gate passed")
+    elif command == "space":
+        space()
     elif command == "plan":
         plan()
     elif command == "public-gate":
