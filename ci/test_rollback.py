@@ -18,6 +18,7 @@ class Recovery(unittest.TestCase):
         self.images = {}
         self.good = self.image(1)
         self.bad = self.image(2)
+        self.enterContext(patch.object(r.snapshots, "tip", return_value=""))
         self.tag = self.bad
         self.puts = []
         self.enterContext(patch.dict(p.ENV, dict(
@@ -108,6 +109,10 @@ class Recovery(unittest.TestCase):
 
     def test_security_tag_image_is_ineligible_for_stable_recovery(self):
         self.blocked(CANDIDATE=self.image(1, channel="security"))
+
+    def test_denied_recovery_base_never_retagged(self):
+        with patch.object(r.dx, "state", return_value=r.dx.Policy(True, ("sha256:" + "1"*64,), 20)):
+            self.blocked()
 
     def test_broken_signature_or_claims(self):
         for result in ([ValueError("bad signature")], [None, ValueError("candidate only")]):

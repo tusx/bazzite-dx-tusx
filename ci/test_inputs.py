@@ -113,6 +113,7 @@ class Proposals(unittest.TestCase):
             GITHUB_ACTIONS="true", VISIBILITY="public", RUNNER_ARCH="X64", ZERO_SPEND_CONFIRMED="true",
             FROM_MAIN="", PROPOSAL=base64.b64encode(i.encode(NEW).encode()).decode()), clear=True))
         self.enterContext(patch.object(p, "main_head"))
+        self.enterContext(patch.object(u.dx, "state", return_value=u.dx.Policy()))
         self.enterContext(patch("sys.stdout", io.StringIO()))
 
     def test_owner_or_schedule_only(self):
@@ -137,7 +138,7 @@ class Proposals(unittest.TestCase):
 
     def test_no_change_no_output(self):
         service = SimpleNamespace(maintain=lambda old, new: new, verify=lambda obj: None)
-        with patch.dict(sys.modules, advisory=service), patch.object(p, "upstream"), \
+        with patch.dict(sys.modules, advisory=service), patch.object(p, "upstream", return_value=CURRENT["base"]), \
                 patch.object(u.history, "tip", return_value=HEAD), \
                 patch.object(u.history, "read_commit", return_value=CURRENT), \
                 patch.object(u, "discover", return_value=CURRENT), patch.object(p, "output") as output:
@@ -146,6 +147,7 @@ class Proposals(unittest.TestCase):
 
     def test_history_rechecks_signature(self):
         with patch.dict(p.ENV, FROM_MAIN=OLD), patch.object(u, "historical", return_value=NEW), \
+                patch.object(u.history, "tip", return_value=""), \
                 patch.object(p, "upstream", side_effect=ValueError) as verify, \
                 patch.object(p, "output", side_effect=AssertionError), self.assertRaises(ValueError):
             u.resolve()

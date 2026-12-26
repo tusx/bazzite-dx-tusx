@@ -6,7 +6,7 @@
 
 | Source | What is automated | What needs review |
 | --- | --- | --- |
-| [Bazzite DX](https://github.com/ublue-os/bazzite) | With `FOLLOW_DX=enabled`, maintenance resolves the upstream DX stable image and verifies its signature before recording its digest. | Upstream supplies the kernel and most of the OS. A Fedora major change or unexpected package set needs review. A fixed base must come from a trusted upstream release. |
+| [Bazzite DX](https://github.com/ublue-os/bazzite) | Maintenance tracks compatible signed DX stable digests by default. Set `FOLLOW_DX=disabled` to freeze the base. See [DX rollback and resume](README.md#roll-back-a-dx-update). | Upstream supplies the kernel and most of the OS. A Fedora major change or unexpected package set needs review. A fixed base must come from a trusted upstream release. |
 | Fedora | Daily maintenance resolves the requested Node.js family including npm, and Syncthing. It verifies the Fedora RPM signatures and records exact versions and SHA-256 hashes. | New package names, changed dependencies and architecture changes require reviewed code. |
 | mergerfs | Builds verify the archive and license hashes pinned in main. | This standalone binary is outside Fedora advisory coverage. Review each release and both hashes on main. Remove it if its safety is in doubt. |
 

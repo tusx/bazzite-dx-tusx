@@ -61,7 +61,7 @@ Keep signing secrets in their existing protected environments.
 | `IMAGE_CI=enabled` | Allows proposals and image planning. |
 | `AUTO_FOLLOW=enabled` | Opt in to main push and daily builds. Delete it or set `disabled` for manual builds. Only exact lowercase `enabled` opts in. |
 | `PROMOTE_STABLE=enabled` | Allows a verified release. It cannot start a build by itself. Use `paused` for an incident hold. |
-| `FOLLOW_DX=enabled` | During daily maintenance, consider the current signed DX stable base. Otherwise keep the previous verified base. |
+| `FOLLOW_DX` | Unset or `enabled` tracks compatible signed DX stable updates in `packages` by default. Set `disabled` to freeze the base while checking RPMs. |
 | `FOLLOW_PACKAGES=enabled` | Automatic builds use the latest verified `packages` snapshot. Otherwise they use main's reviewed lock. |
 | `SECURITY_CHANNEL=enabled` | Allow a separate owner-dispatched `:security` channel. No automatic security publishing. |
 | `AUTO_MERGE_LOCKS=enabled` | Optional merge of an owner-approved RPM-only main PR while following. Independent of daily data branch updates. |
@@ -87,6 +87,13 @@ want to choose exactly when to build again. Variable changes do not
 cancel queued or running jobs. Review those separately. Existing machines
 tracking `:stable` still receive any release published manually.
 A machine tracking a digest stays on that digest until switched.
+
+**Version a promoted image.** Follow [Version a tested image](RELEASES.md).
+Copy `build_run` and `image_digest` from the verified promotion summary.
+Choose `release_kind` and leave `publish_version` blank to preview. Only
+the owner can confirm the exact proposed version after the full run passes.
+The first eligible stable release is `v1.0.0`. GitHub releases record
+tested digests without moving either GHCR channel.
 
 ## Release controls
 
@@ -150,8 +157,13 @@ and main-only signing environments. Do not grant bypass privileges.
 
 With CI enabled and no incident hold, **Maintain package snapshots**
 runs daily on main. It also accepts an owner dispatch from **Actions →
-Maintain package snapshots → Run workflow → main**. Leave all inputs
-blank and optional switches off for normal discovery.
+Maintain package snapshots → Run workflow → main**. Keep all inputs
+at their defaults for normal discovery. The bot follows signed DX stable
+by default. It checks the manifest, configuration digest, bootable Linux
+x86-64 platform, Fedora major, release version and creation time. Changed
+bases must advance both version and timestamp. A major transition or an
+ambiguous replacement needs manual review. Only pinned inputs enter
+`packages`. No upstream workflow or source tree is merged.
 
 1. A read-only resolver verifies the base and uses
    [DNF5 store](https://dnf5.readthedocs.io/en/latest/commands/install.8.html)
@@ -182,6 +194,55 @@ blank and optional switches off for normal discovery.
    stop the build. The VM checks the installed lock. An advisory check
    runs before planning and again after VM tests. A moving `latest` head
    invalidates the pending release. An explicit SHA remains fixed.
+
+### Roll back a DX update
+
+Use this for a regression in the current `packages` base. It restores
+the exact earlier lock in a new commit without rewriting history. Protect
+`packages` against deletion and force pushes. The verified bot commit
+message carries the hold and rejected digests. Losing that history loses
+these controls. Keep an independent record of affected releases.
+
+1. Disable Auto Follow and set `PROMOTE_STABLE=paused`. Review queued
+   and running jobs. Record the full **current** `packages` SHA and its
+   `base` digest from `build_files/inputs.lock.json`. Identify a known-good
+   earlier package SHA. If the first snapshot imported a regression,
+   use `main` for the earlier reviewed main lock when compatible.
+2. As the owner, open **Actions → Maintain package snapshots → Run workflow
+   → main**. Select `dx_action=rollback`. Enter the current SHA in
+   `expected_packages`, the current affected `sha256:…` base in
+   `expected_dx`, and the good full SHA or `main` in `rollback_to`. Leave
+   other inputs at defaults. The target must have an earlier signed DX
+   version and timestamp, matching Fedora major, reviewed mergerfs pin and
+   matching manual omissions and holds. Stale inputs, missing pinned files
+   or failed advisory checks stop the operation. Never substitute an
+   unverified mirror or bypass the checks.
+3. Inspect the new snapshot SHA, base and lock hash in the summary. The
+   hold survives scheduled runs and variable changes. Ordinary maintenance
+   checks the held lock without advancing it. Only explicit owner builds
+   on that base are eligible. Use **Build once** with that SHA and
+   publication off. Inspect the signed candidate and VM results. Once
+   cleared, keep Auto Follow off, restore `PROMOTE_STABLE=enabled` and
+   authorize a fresh verified release if needed.
+4. To resume, verify a corrected DX stable version newer than the
+   rejected release. Leave `FOLLOW_DX` unset or `enabled` and take
+   `PROMOTE_STABLE` out of `paused` (use `disabled` to keep publication
+   blocked). Run the same maintenance workflow with `dx_action=resume`,
+   the **new current** `expected_packages` SHA, the fixed upstream stable
+   digest in `expected_dx` and `rollback_to` blank. Review the fresh lock
+   before testing. Previously rejected digests remain blocked for main,
+   historical selections, versioning and emergency recovery targets.
+
+**Published images and installed machines are separate.** For an affected
+stable tag use [emergency rollback](#emergency-security-rollback). Run the
+read-only check first. This can recover an earlier retained stable release
+from before snapshot tracking if its release signature, base, revision
+and GitHub provenance verify and the base is allowed. Those older images
+cannot receive a new numbered release. If no safe image exists, keep the
+pause and prepare a correction. For a machine already updated, follow
+[local recovery](#recover-a-machine-that-already-booted-the-affected-release)
+and verify the previously booted deployment before resuming updates.
+A package rollback never changes an installed deployment or a public tag.
 
 ### Main lock changes and incident holds
 
@@ -247,7 +308,7 @@ does not remove an existing tag or change client tracking.
 ### When the image rebuilds
 
 With Auto Follow enabled, a push limited to `.github/CODEOWNERS`,
-`README.md` and `SECURITY-UPDATES.md` skips the workflow. Every other path counts, including license files,
+`README.md`, `RELEASES.md` and `SECURITY-UPDATES.md` skips the workflow. Every other path counts, including license files,
 `NOTICE`, scripts, workflows and new files. Mixed pushes still run the
 planner. Keep these exceptions aligned with the workflow if the
 build context changes.
@@ -258,7 +319,7 @@ snapshot, channel and lock hash against signed claims before comparing trees.
 Identical inputs and source revision skip the build immediately.
 For a different revision, the planner fetches just the signed commit
 from the public repository and compares both committed trees. Changes
-limited to the same three paths also skip the build. The release retains its
+limited to the same four paths also skip the build. The release retains its
 original signed revision and provenance. Use that revision for verification.
 
 A changed snapshot or lock hash, other source differences, incomplete labels

@@ -32,6 +32,7 @@ class Packages(unittest.TestCase):
                                      GITHUB_ACTOR="tusx", GITHUB_TRIGGERING_ACTOR="tusx", clear=True))
         self.enterContext(patch("sys.stdout", io.StringIO()))
         git_hash = hashlib.sha256(f"blob {len(RAW)}\0".encode() + RAW).hexdigest()
+        self.enterContext(patch.object(u.dx, "state", return_value=u.dx.Policy()))
         self.record = {"sha": HEAD, "parents": [{"sha": PREVIOUS}], "author": {"login": s.BOT},
                        "committer": {"login": s.BOT},
                        "commit": {"verification": {"verified": True}, "tree": {"sha": MAIN}}}
@@ -54,7 +55,8 @@ class Packages(unittest.TestCase):
                 s.read_commit(HEAD, parent=PREVIOUS)
 
     def test_selection_uses_only_verified_ancestry(self):
-        self.assertEqual(s.select("main"), ("main", DATA))
+        with patch.object(s, "tip", return_value=""):
+            self.assertEqual(s.select("main"), ("main", DATA))
         self.api.assert_not_called()
         with patch.object(s, "tip", return_value=HEAD), patch.object(s, "read_commit", return_value=DATA):
             self.assertEqual(s.select("latest")[0], HEAD)

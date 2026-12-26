@@ -39,7 +39,7 @@ def tip():
     return revision(refs[0]["object"]["sha"])
 
 
-def read_commit(sha, *, parent=None):
+def verified_commit(sha, *, parent=None):
     record = api("commits/" + revision(sha))
     commit = record["commit"]
     parents = [x["sha"] for x in record["parents"]]
@@ -48,6 +48,11 @@ def read_commit(sha, *, parent=None):
               commit["verification"]["verified"] is True, "unverified package commit")
     if parent is not None:
         p.require(parents == ([parent] if parent else []), "package parent changed")
+    return record
+
+
+def read_commit(sha, *, parent=None):
+    commit = verified_commit(sha, parent=parent)["commit"]
     tree = api("git/trees/" + revision(commit["tree"]["sha"]) + "?recursive=1")
     p.require(tree["truncated"] is False and len(tree["tree"]) == 2, "unexpected package tree")
     directory, blob = tree["tree"]
@@ -63,9 +68,12 @@ def read_commit(sha, *, parent=None):
     return parse(raw.decode())
 
 
-def select(request):
+def select(request, *, maintenance=False):
+    from dx import allow_build
     main = parse(LOCK.read_text())
     if request == "main":
+        if not maintenance:
+            allow_build(main)
         return "main", main
     head = tip()
     p.require(head, "package history unavailable")
@@ -77,6 +85,8 @@ def select(request):
                   "snapshot outside package history")
     lock = read_commit(sha)
     p.require(lock["mergerfs"] == main["mergerfs"], "unreviewed mergerfs change")
+    if not maintenance:
+        allow_build(lock)
     return sha, lock
 
 

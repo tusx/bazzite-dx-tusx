@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 import pipeline as p
 import snapshots as history
+import dx
 from build_files.inputs import FLAGS, GROUPS, LOCK, NEVRA, encode, parse
 
 WORKFLOW = p.REPO + "/.github/workflows/propose-inputs.yml@" + p.MAIN
@@ -42,8 +43,7 @@ def historical(selected):
     return parse(git("cat-file", "blob", spec))
 
 
-def discover(current):
-    base = p.upstream("stable" if p.ENV.get("FOLLOW_DX") == "enabled" else current["base"])
+def discover(current, base):
     # No mounts, workspace, runner credentials, custom packages or signing environment.
     with Path("build_files/inputs.py").open("rb") as code:
         result = subprocess.check_output(
@@ -62,6 +62,9 @@ def editing():
 
 
 def validate_request():
+    dx.validate()
+    if dx.action() != "maintain":
+        return
     e = p.ENV
     selected = e.get("FROM_MAIN", "")
     restore = e.get("RESTORE_SNAPSHOT", "")
@@ -86,6 +89,7 @@ def resolve():
     if selected:
         proposal = historical(selected)
         p.require(proposal["mergerfs"] == main["mergerfs"], "unreviewed mergerfs change")
+        dx.allow_build(proposal)
         p.upstream(proposal["base"])
         if proposal != main:
             p.output(proposal=base64.b64encode(encode(proposal).encode()).decode(), previous="main")
@@ -93,18 +97,38 @@ def resolve():
     import advisory
     head = history.tip()
     stored = history.read_commit(head) if head else main
+    policy = dx.state(head)
+    if dx.action() == "rollback":
+        import tempfile
+        from build_files.inputs import fetch
+        proposal, _ = dx.rollback(head, stored, policy)
+        advisory.verify(proposal)
+        # Prove the exact archived bytes are available before recording a rollback.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / LOCK.name).write_text(encode(proposal))
+            fetch(root, proposal["base"])
+        p.require(history.tip() == head, "package head moved during recovery check")
+        p.output(proposal=base64.b64encode(encode(proposal).encode()).decode(), previous=head)
+        return
+    if policy.held and dx.action() == "maintain" and not editing():
+        advisory.verify(stored)
+        p.upstream(stored["base"])
+        print("DX hold active. Explicit owner resume required.")
+        return
     # Only the already reviewed main pin may replace a stale mergerfs pin.
     previous = {**stored, "mergerfs": main["mergerfs"]}
     if editing():
         restore = p.ENV.get("RESTORE_SNAPSHOT")
-        source = discover(previous) if restore == "latest" else history.select(restore)[1] if restore else None
+        source = discover(previous, p.upstream(previous["base"])) if restore == "latest" else history.select(restore)[1] if restore else None
         proposal = advisory.edit(previous, source, p.ENV.get("REMOVE_PACKAGES", ""),
                                  p.ENV.get("RESTORE_PACKAGES", ""), hold=restore != "latest")
     else:
+        base = dx.next_base(head, previous, policy)
         try:
-            resolved = discover(previous)
+            resolved = discover(previous, base)
         except subprocess.CalledProcessError as error:
-            if error.cmd[0] != "sudo":
+            if dx.action() == "resume" or error.cmd[0] != "sudo":
                 raise
             resolved = None
         proposal = advisory.maintain(previous, resolved)
@@ -157,23 +181,34 @@ def advance():
     p.require(history.tip() == parent, "package branch changed")
     main = parse(LOCK.read_text())
     previous = history.read_commit(parent) if parent else main
+    policy = dx.state(parent)
     raw = base64.b64decode(p.ENV["PROPOSAL"], validate=True).decode()
     proposal = parse(raw)
     p.require(proposal["mergerfs"] == main["mergerfs"], "unexpected mergerfs change")
-    if editing() or p.ENV.get("FOLLOW_DX") != "enabled":
-        p.require(proposal["base"] == previous["base"] and proposal["fedora"] == previous["fedora"],
-                  "DX tracking disabled")
-    elif proposal["base"] != previous["base"]:
-        p.require(proposal["base"] == p.upstream("stable"), "stale DX input")
-    check_scope(previous, proposal)
+    p.require(proposal["fedora"] == previous["fedora"], "incompatible Fedora change")
+    if dx.action() == "rollback":
+        expected, policy = dx.rollback(parent, previous, policy)
+        p.require(expected == proposal, "rollback differs from selected lock")
+    else:
+        p.require(not policy.held or editing() or dx.action() == "resume", "DX hold active")
+        if dx.action() == "resume" or proposal["base"] != previous["base"]:
+            expected = dx.next_base(parent, previous, policy, editing=editing())
+            p.require(proposal["base"] == expected, "stale DX input")
+        if dx.action() == "resume":
+            policy = policy._replace(held=False)
+        check_scope(previous, proposal)
+    p.require(proposal["base"] not in policy.rejected, "rejected base")
     p.upstream(proposal["base"])
     if not parent or proposal != previous:
         # An orphan root and one linear history. Never copy the main tree.
         tree = api("git/trees", {"tree": [{"path": str(LOCK), "type": "blob", "mode": "100644",
                                           "content": raw}]})["sha"]
         sha = api("git/commits", {"tree": tree, "parents": [parent] if parent else [],
-                                  "message": "Update verified public package lock"})["sha"]
-        p.require(history.read_commit(sha, parent=parent) == proposal, "commit verification failed")
+                                  "message": dx.message(policy)})["sha"]
+        p.require(history.read_commit(sha, parent=parent) == proposal and dx.state(sha) == policy,
+                  "commit verification failed")
+        if dx.action() != "rollback" and proposal["base"] != previous["base"]:
+            p.require(p.upstream("stable") == proposal["base"], "upstream advanced")
         p.main_head()
         p.require(history.tip() == parent, "stale package branch")
         if parent:
@@ -182,7 +217,8 @@ def advance():
             api("git/refs", {"ref": "refs/heads/" + history.BRANCH, "sha": sha})
         p.require(history.tip() == sha, "check package head")
         with open(p.ENV["GITHUB_STEP_SUMMARY"], "a") as report:
-            print(f"Verified package snapshot `{sha}`, lock `{p.digest(raw.encode())}`.", file=report)
+            print(f"Verified package snapshot `{sha}`, lock `{p.digest(raw.encode())}`, "
+                  f"DX `{proposal['base']}`, hold `{policy.held}`.", file=report)
     if (not editing() and proposal != main and p.ENV.get("MERGE_APPROVED") == "true"
             and p.ENV.get("GITHUB_EVENT_NAME") == "workflow_dispatch"):
         publish()

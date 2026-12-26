@@ -46,12 +46,12 @@ class Planning(unittest.TestCase):
         workflow = Path(__file__).parents[1] / ".github/workflows/image.yml"
         ignored = workflow.read_text().split("    paths-ignore:\n")[1].split("  schedule:")[0]
         self.assertEqual(ignored.splitlines(), ["      - '.github/CODEOWNERS'", "      - 'README.md'",
-                                                 "      - 'SECURITY-UPDATES.md'"])
-        self.assertEqual(p.NON_BUILD_PATHS, {b".github/CODEOWNERS", b"README.md", b"SECURITY-UPDATES.md"})
+                                                 "      - 'SECURITY-UPDATES.md'", "      - 'RELEASES.md'"])
+        self.assertEqual(p.NON_BUILD_PATHS, {b".github/CODEOWNERS", b"README.md", b"SECURITY-UPDATES.md", b"RELEASES.md"})
 
     def test_scheduled_and_manual_skips_use_signed_old_revision(self):
         for event in ("schedule", "workflow_dispatch", "push"):
-            for paths in (b"", b"README.md\0", b"SECURITY-UPDATES.md\0", b".github/CODEOWNERS\0", b".github/CODEOWNERS\0README.md\0"):
+            for paths in (b"", b"README.md\0", b"SECURITY-UPDATES.md\0", b"RELEASES.md\0", b".github/CODEOWNERS\0", b".github/CODEOWNERS\0README.md\0"):
                 with self.subTest(event=event, paths=paths), patch.dict(p.ENV, GITHUB_EVENT_NAME=event):
                     self.verify.reset_mock()
                     self.output.reset_mock()

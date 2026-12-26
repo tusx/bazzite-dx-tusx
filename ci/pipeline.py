@@ -24,7 +24,7 @@ MEDIA = "application/vnd.oci.image.manifest.v1+json"
 REVISION = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 DIGEST = re.compile("sha256:[0-9a-f]{64}")
 # Exact exceptions shared with the push filter. Every other path counts.
-NON_BUILD_PATHS = {b".github/CODEOWNERS", b"README.md", b"SECURITY-UPDATES.md"}
+NON_BUILD_PATHS = {b".github/CODEOWNERS", b"README.md", b"SECURITY-UPDATES.md", b"RELEASES.md"}
 ENV = os.environ
 SIGNER = ENV.pop("COSIGN_PRIVATE_KEY", "")
 
@@ -380,7 +380,16 @@ def promote():
     expected = ENV["CHANNEL_OLD"] if tag == "security" else ENV["OLD"]
     registry(IMAGE, tag, data, if_match=expected or None)
     require(digest(registry(IMAGE, tag, anonymous=True)) == ENV["CANDIDATE"], "tag mismatch")
-    verify(IMAGE, ENV["CANDIDATE"], "release.pub", claims())
+    proof = claims()
+    verify(IMAGE, ENV["CANDIDATE"], "release.pub", proof)
+    if ENV.get("GITHUB_STEP_SUMMARY"):
+        with open(ENV["GITHUB_STEP_SUMMARY"], "a") as report:
+            print(f"## Verified promotion to `{tag}`\n\n"
+                  f"- `build_run` → `{ENV['GITHUB_RUN_ID']}`\n"
+                  f"- `image_digest` → `{ENV['CANDIDATE']}`\n"
+                  f"- Package snapshot `{proof['snapshot']}` at source `{proof['revision']}`\n"
+                  f"- DX base `{proof['base']}`\n\n"
+                  "Preview in **Version a tested image** with `publish_version` blank.", file=report)
 
 
 def main():
