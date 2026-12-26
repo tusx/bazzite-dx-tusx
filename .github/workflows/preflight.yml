@@ -1,0 +1,60 @@
+name: Ephemeral build check
+on:
+  push:
+    branches: [ci/verify-build]
+
+permissions: {}
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'tusx/bazzite-dx-tusx' &&
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/ci/verify-build'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 75
+    steps:
+      - name: Verify standard public runner and fetch public source anonymously
+        env:
+          VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          set -euo pipefail
+          [[ $VISIBILITY == public && $RUNNER_ENVIRONMENT == github-hosted ]]
+          [[ $RUNNER_ARCH == X64 && $RUNNER_OS == Linux ]]
+          git clone --quiet --no-tags --depth=1 --single-branch --branch ci/verify-build \
+            https://github.com/tusx/bazzite-dx-tusx.git .
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B ci/test_pipeline.py
+          bash ci/setup.sh upstream-only
+      - name: Verify signed upstream manifest
+        run: |
+          set -euo pipefail
+          PYTHONPATH=ci python3 -B - <<'PY'
+          import os, pipeline
+          base = pipeline.upstream()
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print("BASE_SHA=" + base, file=env)
+          PY
+      - name: Make space on the disposable runner
+        uses: ublue-os/remove-unwanted-software@695eb75bc387dbcd9685a8e72d23439d8686cba6
+      - name: Build locally and check the resulting payload
+        run: |
+          set -euo pipefail
+          free=$(df -B1 --output=avail /var/lib | tail -1)
+          echo "Available bytes after cleanup $free"
+          ((free >= 32 * 1024 * 1024 * 1024))
+          context=$(bash ci/context.sh)
+          start=$(date +%s)
+          { sudo podman build --format oci --pull=always --layers=false \
+            --build-arg "BASE=ghcr.io/ublue-os/bazzite-dx@$BASE_SHA" \
+            --build-arg "DIGEST=$BASE_SHA" --build-arg "REVISION=$GITHUB_SHA" \
+            -t localhost/preflight "$context"; } > "$RUNNER_TEMP/build.log" 2>&1 || {
+              grep -E '^(STEP |\[[0-9]+/[0-9]+\] STEP |Missing (kernel components|firmware payload|command): [a-zA-Z0-9_, .-]+$|No packaged kernel$)' \
+                "$RUNNER_TEMP/build.log" | tail -15 | cut -c1-160 || true
+              grep -Eio 'no space left on device|too many layers|permission denied|failed to resolve|no match for argument|error pulling|mounting overlay|package [[:alnum:]_.+-]+ is not installed|not enough free space|signature verification failed|failed to download|exit status [0-9]+' \
+                "$RUNNER_TEMP/build.log" | tail -15 || true
+              exit 1
+          }
+          size=$(sudo podman image inspect --format '{{.Size}}' localhost/preflight)
+          echo "Build seconds $(( $(date +%s) - start )), image bytes $size, free bytes after $(df -B1 --output=avail /var/lib | tail -1)"
+          { sudo podman run --rm --pull=never --network=none --read-only -i \
+            --entrypoint /bin/bash localhost/preflight -s; } < build_files/check.sh
