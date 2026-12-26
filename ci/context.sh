@@ -4,7 +4,7 @@ set -euo pipefail
 # Only this fresh directory is passed to the builder.
 dir=$(mktemp -d)
 mkdir "$dir/build_files"
-for path in Containerfile LICENSE LICENSE.Apache-2.0 NOTICE build_files/{build,check}.sh; do
+for path in Containerfile LICENSE LICENSE.Apache-2.0 NOTICE build_files/{build,check}.sh build_files/kernel.py; do
     git show "HEAD:$path" > "$dir/$path"
 done
 cd "$dir/build_files"

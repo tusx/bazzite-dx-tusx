@@ -6,7 +6,7 @@ get https://github.com/sigstore/cosign/releases/download/v3.1.3/cosign-linux-amd
 echo "4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71  $RUNNER_TEMP/cosign" | sha256sum -c -
 chmod 755 "$RUNNER_TEMP/cosign"
 echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-if [[ ${1:-} != release-only ]]; then
+if [[ ${1:-} != release-only && ${1:-} != sign-test ]]; then
     get https://raw.githubusercontent.com/ublue-os/bazzite/7f9bea07279444adb1d084a949a4a88a8711dbc2/cosign.pub upstream.pub
     echo "af78ecfda6eb21c35195af3739341715e9cfc3f2f5911dd9c10b0670547bf6e8  upstream.pub" | sha256sum -c -
 fi

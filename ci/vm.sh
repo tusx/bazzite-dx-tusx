@@ -45,6 +45,7 @@ ImportCredential=request
 ImportCredential=trust
 ImportCredential=check
 ImportCredential=testkey
+ImportCredential=kernelcert
 ExecStart=/usr/bin/bash %d/guest
 StandardOutput=journal
 StandardError=journal
@@ -88,11 +89,15 @@ PYTHON
         -fw_cfg name=opt/io.systemd.credentials/request,file=request \
         -fw_cfg name=opt/io.systemd.credentials/check,file=check.sh \
         -fw_cfg name=opt/io.systemd.credentials/trust,file=trust.sh \
+        -fw_cfg name=opt/io.systemd.credentials/kernelcert,file=kernel.pem \
         -fw_cfg name=opt/io.systemd.credentials/testkey,file=test.pub
     boot=$(tr -d '\r' < "$phase.serial" | awk -v n="$nonce" -v p="$phase" -v d="$expected" \
         'NF==5 && $1=="PASS" && $2==n && $3==p && $4==d { print $5 }')
     [[ $boot =~ ^[0-9a-f-]{36}$ && -z ${seen[$boot]+x} ]]
     seen[$boot]=1
+    if [[ $phase == candidate ]]; then
+        echo "Verified Secure Boot, kernel signature, active BPF LSM and unsigned-module taint check"
+    fi
     echo "Verified $phase $expected"
 done
 printf 'proof=%s\nrollback=%s\n' "$CANDIDATE" "$prior" >> "$GITHUB_OUTPUT"

@@ -81,7 +81,7 @@ jobs:
       - run: python3 ci/pipeline.py guard
       - run: python3 -B -m unittest discover -s ci
       - &setup
-        env:
+        env: &public-keys
           TEST_PUBLIC_B64: ${{ secrets.TEST_PUBLIC_B64 }}
           RELEASE_PUBLIC_B64: ${{ secrets.RELEASE_PUBLIC_B64 }}
         run: bash ci/setup.sh
@@ -106,7 +106,7 @@ jobs:
       candidate: ${{ steps.push.outputs.digest }}
     steps:
       - *checkout
-      - *setup
+      - run: bash ci/setup.sh upstream-only
       - *room
       - *space
       - name: Build from verified digest
@@ -172,7 +172,8 @@ jobs:
       attestations: read
     steps:
       - *checkout
-      - *setup
+      - env: *public-keys
+        run: bash ci/setup.sh sign-test
       - &login
         env:
           GH_TOKEN: ${{ github.token }}

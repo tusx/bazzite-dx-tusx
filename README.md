@@ -18,6 +18,32 @@ No drives, exports, accounts, login sessions, networks or fan policies
 are configured. Use user-managed applications and containers for other
 development tools. Keep per-device configuration outside this repository.
 
+## Kernel readiness for Easy Anti-Cheat
+
+Epic's [Fortnite Linux beta](https://onlineservices.epicgames.com/news/eac-linux-v2-brings-fortnite-to-linux-in-beta)
+includes Bazzite. Its [Linux v2 requirements](https://onlineservices.epicgames.com/news/introducing-easy-anti-cheat-linux-v2)
+recognize Universal Blue kernel signing for Bazzite and derivatives.
+This image has no separate game certification. Eligibility can change.
+
+- Each build compares SHA-256 hashes of every packaged `vmlinuz` and its
+  config before and after customizing the verified DX base. It requires
+  EFI boot support, module signing, AMD IOMMU, TPM, lockdown and BPF
+  support, BPF in the default LSM list and the upstream diagnostic.
+- The existing candidate boot checks Secure Boot with shim validation,
+  verifies the running kernel version's packaged image against the pinned
+  Universal Blue certificate and requires active BPF LSM with no unsigned
+  module taint. A missing capability or signing key rotation blocks
+  promotion pending review. No extra build or VM boot is needed.
+- On the physical machine, run [`ujust check-anticheat`](https://github.com/ublue-os/bazzite/blob/7f9bea07279444adb1d084a949a4a88a8711dbc2/system_files/desktop/shared/usr/share/ublue-os/just/96-bazzite-anticheat.just)
+  after installation and after updates. Review the local administrator
+  prompt and results for Secure Boot and trusted keys, TPM 2.0 and measured
+  boot, IOMMU without passthrough, lockdown, kexec and module policy.
+  CI cannot verify those physical settings or game access.
+- Only if changes are required, review the proposed boot arguments and
+  recovery plan before separately authorizing `ujust check-anticheat --set-kargs`.
+  Reboot after applying changes and rerun the diagnostic. The recipe leaves
+  boot arguments and firmware settings alone and installs no anti-cheat service.
+
 ## Release controls
 
 The [Universal Blue template](https://github.com/ublue-os/image-template)
