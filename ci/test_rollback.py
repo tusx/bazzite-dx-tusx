@@ -73,8 +73,9 @@ class Recovery(unittest.TestCase):
         self.assertIn("inputs.apply && vars.PROMOTE_STABLE == 'paused'", workflow)
         main = (Path(__file__).parents[1] / ".github/workflows/image.yml").read_text()
         self.assertIn("group: image-release", main)
-        self.assertIn("github.event_name == 'workflow_dispatch' || vars.PROMOTE_STABLE != 'paused'",
-                      main.split("  plan:")[1].split("  build:")[0])
+        plan = main.split("  plan:")[1].split("  build:")[0]
+        self.assertIn("github.event_name == 'workflow_dispatch' && !inputs.capacity_only", plan)
+        self.assertIn("vars.AUTO_FOLLOW == 'enabled' && vars.PROMOTE_STABLE != 'paused'", plan)
         self.assertIn("vars.PROMOTE_STABLE == 'enabled'", main.split("  promote:")[1])
 
     def test_apply_checks_both_releases_and_reads_back_anonymously(self):

@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       capacity_only:
-        description: Check free runner capacity only, without building or publishing
+        description: Capacity check only. Uncheck to authorize an image build from current main
         type: boolean
         default: true
       allow_release:
-        description: Permit stable promotion if separately enabled and all checks pass
+        description: Publish verified build to stable. Leave off for a candidate test
         type: boolean
         default: false
       bootstrap:
@@ -31,6 +31,10 @@ concurrency:
 env:
   VISIBILITY: ${{ github.event.repository.visibility }}
   ZERO_SPEND_CONFIRMED: ${{ vars.ZERO_SPEND_CONFIRMED }}
+  AUTO_FOLLOW: ${{ vars.AUTO_FOLLOW }}
+  CAPACITY_ONLY: ${{ inputs.capacity_only || false }}
+  ALLOW_RELEASE: ${{ inputs.allow_release || false }}
+  PROMOTE_STABLE: ${{ vars.PROMOTE_STABLE }}
   BOOTSTRAP: ${{ inputs.bootstrap || false }}
   IMAGE: ghcr.io/tusx/bazzite-dx-tusx
 
@@ -65,8 +69,11 @@ jobs:
       github.repository == 'tusx/bazzite-dx-tusx' &&
       github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' &&
       vars.ZERO_SPEND_CONFIRMED == 'true' && vars.IMAGE_CI == 'enabled' &&
-      (github.event_name == 'workflow_dispatch' || vars.PROMOTE_STABLE != 'paused') &&
-      (github.event_name != 'workflow_dispatch' || !inputs.capacity_only)
+      ((github.event_name == 'workflow_dispatch' && !inputs.capacity_only &&
+        github.actor == 'tusx' && github.triggering_actor == 'tusx') ||
+       ((github.event_name == 'push' || github.event_name == 'schedule') &&
+        vars.AUTO_FOLLOW == 'enabled' && vars.PROMOTE_STABLE != 'paused' &&
+        (github.run_attempt == '1' || github.triggering_actor == 'tusx')))
     runs-on: ubuntu-26.04
     timeout-minutes: 8
     permissions:
@@ -223,7 +230,10 @@ jobs:
   promote:
     if: >-
       success() && vars.PROMOTE_STABLE == 'enabled' &&
-      (github.event_name != 'workflow_dispatch' || inputs.allow_release)
+      ((github.event_name == 'workflow_dispatch' && inputs.allow_release &&
+        github.actor == 'tusx' && github.triggering_actor == 'tusx') ||
+       ((github.event_name == 'push' || github.event_name == 'schedule') &&
+        vars.AUTO_FOLLOW == 'enabled' && (github.run_attempt == '1' || github.triggering_actor == 'tusx')))
     needs: [plan, build, sign-test, vm]
     runs-on: ubuntu-26.04
     timeout-minutes: 12
@@ -242,7 +252,6 @@ jobs:
           BASE_SHA: ${{ needs.plan.outputs.base }}
           OLD: ${{ needs.plan.outputs.old }}
           CANDIDATE: ${{ needs.build.outputs.candidate }}
-          PROMOTE_STABLE: ${{ vars.PROMOTE_STABLE }}
           PROOF: ${{ needs.vm.outputs.proof }}
           ROLLBACK: ${{ needs.vm.outputs.rollback }}
         run: python3 ci/pipeline.py promote

@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Propose data only. Never run historical code, edit main, open PRs or publish images."""
+"""Propose lock data and optionally merge a verified, owner-approved RPM update."""
 import base64
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
+from urllib.parse import urlencode
 
 import pipeline as p
-from build_files.inputs import LOCK, encode, parse
+from build_files.inputs import LOCK, NEVRA, encode, parse
 
 WORKFLOW = p.REPO + "/.github/workflows/propose-inputs.yml@" + p.MAIN
 
@@ -69,10 +70,10 @@ def resolve():
     p.output(proposal=base64.b64encode(encode(proposal).encode()).decode())
 
 
-def api(path, body=None):
+def api(path, body=None, *, method="POST"):
     args = ["gh", "api", "repos/" + p.REPO + "/" + path]
     if body is not None:
-        args += ["--method", "POST", "--input", "-"]
+        args += ["--method", method, "--input", "-"]
     return json.loads(subprocess.check_output(args, input=json.dumps(body).encode() if body else None,
                                               stderr=subprocess.DEVNULL))
 
@@ -87,7 +88,81 @@ def ref_sha(branch):
     return refs[0]["object"]["sha"]
 
 
+def merge_enabled(current, proposal):
+    e = p.ENV
+    if not (e.get("AUTO_FOLLOW") == e.get("AUTO_MERGE_LOCKS") == e.get("PROMOTE_STABLE") == "enabled"
+            and not e.get("FROM_MAIN") and e.get("GITHUB_REF_PROTECTED") == "true"
+            and ((e["GITHUB_EVENT_NAME"] == "schedule" and e.get("GITHUB_RUN_ATTEMPT") == "1")
+                 or (e["GITHUB_EVENT_NAME"] == "workflow_dispatch" and e.get("MERGE_APPROVED") == "true"))):
+        return False
+    old, new = current["rpms"], proposal["rpms"]
+
+    # No base, release, dependency membership, mergerfs or same-version repack changes.
+    def names(rpms):
+        return {NEVRA.fullmatch(nevra)[1] for nevra in rpms}
+
+    return (old != new and current == {**proposal, "rpms": old} and names(old) == names(new)
+            and all(old[key] == new[key] for key in old.keys() & new.keys()))
+
+
+def approved(path, sha):
+    reviews = api(path + "/reviews?per_page=100")
+    if len(reviews) >= 100:
+        return False
+    owner = [r for r in reviews if r["user"]["login"] == "tusx"]
+    return bool(owner and owner[-1]["state"] == "APPROVED" and owner[-1]["commit_id"] == sha)
+
+
+def merge_reviewed(branch, sha, actual):
+    # publish() already bound this one-parent bot commit to the exact regenerated
+    # tree. Never check out PR contents or use a privileged PR event.
+    authorize()
+    if actual["commit"]["verification"]["verified"] is not True:
+        return False
+    checks = ["/.github/ @tusx", "/ci/ @tusx", "/build_files/ @tusx", "/Containerfile @tusx"]
+    if Path(".github/CODEOWNERS").read_text().splitlines() != checks:
+        return False
+    query = urlencode({"state": "open", "base": "main", "head": "tusx:" + branch})
+    matches = api("pulls?" + query)
+    if len(matches) != 1:
+        return False
+    number = int(matches[0]["number"])
+    path = f"pulls/{number}"
+    main = p.ENV["GITHUB_SHA"]
+    metadata = api(path)
+    base, head = metadata["base"], metadata["head"]
+    if not (metadata["state"] == "open" and metadata["draft"] is False and metadata["merged"] is False
+            and metadata["user"]["login"] == "1tera-byte"
+            and base["repo"]["full_name"] == head["repo"]["full_name"] == p.REPO
+            and base["ref"] == "main" and base["sha"] == main
+            and head["ref"] == branch and head["sha"] == sha
+            and metadata["commits"] == metadata["changed_files"] == 1
+            and metadata["mergeable"] is True and metadata["mergeable_state"] == "clean"):
+        return False
+    files = api(path + "/files")
+    if len(files) != 1 or files[0]["filename"] != str(LOCK) or files[0]["status"] != "modified":
+        return False
+    if ref_sha(branch) != sha or not approved(path, sha):
+        return False
+    live = api("branches/main")
+    if live["protected"] is not True or live["commit"]["sha"] != main:
+        return False
+    # GitHub enforces branch rules and the expected PR head at the write.
+    # There is no atomic base precondition. Verify both parents after the call.
+    result = api(path + "/merge", {"sha": sha, "merge_method": "merge",
+                                  "commit_title": f"Merge approved RPM lock update (#{number})",
+                                  "commit_message": "Reviewed Fedora package versions and checksums."},
+                 method="PUT")
+    p.require(result["merged"] is True, "merge denied")
+    merged = api("commits/" + result["sha"])
+    p.require([item["sha"] for item in merged["parents"]] == [main, sha]
+              and merged["commit"]["tree"]["sha"] == actual["commit"]["tree"]["sha"],
+              "merge result changed, inspect main")
+    return True
+
+
 def publish():
+    p.require(p.ENV.get("PROMOTE_STABLE", "").lower() != "paused", "proposal writes paused")
     raw = base64.b64decode(p.ENV["PROPOSAL"], validate=True).decode()
     proposal = parse(raw)
     current = parse(LOCK.read_text())
@@ -106,6 +181,7 @@ def publish():
                              "tree": [{"path": str(LOCK), "mode": "100644", "type": "blob",
                                        "content": raw}]})["sha"]
     sha = ref_sha(branch)
+    existing = sha is not None
     if sha is None:
         sha = api("git/commits", {"message": "Propose reviewed image inputs", "tree": tree,
                                   "parents": [head]})["sha"]
@@ -117,10 +193,14 @@ def publish():
               actual["author"]["login"] == actual["committer"]["login"] == "github-actions[bot]" and
               ref_sha(branch) == sha, "proposal branch changed")
     p.main_head()
+    merged = existing and merge_enabled(current, proposal) and merge_reviewed(branch, sha, actual)
     with open(p.ENV["GITHUB_STEP_SUMMARY"], "a") as report:
+        if merged:
+            print(f"Merged owner-approved RPM lock `{sha}`. The next eligible image plan checks main.", file=report)
+            return
         print(f"Verify main `{head}`, proposal `{sha}` and lock SHA-256 `{hashlib.sha256(raw.encode()).hexdigest()}`.",
               f"[Compare the single lock file](https://github.com/{p.REPO}/compare/main...{branch}).",
-              "The designated collaborator opens the PR. The owner independently reviews and merges.", file=report)
+              "The collaborator opens the PR. The owner reviews the exact head before any merge.", file=report)
 
 
 if __name__ == "__main__":
@@ -128,4 +208,4 @@ if __name__ == "__main__":
         authorize()
         {"resolve": resolve, "publish": publish}[sys.argv[1]]()
     except Exception as error:
-        sys.exit(f"Input proposal failed ({type(error).__name__}). Check main, history, signatures and branch access.")
+        sys.exit(f"Input proposal failed ({type(error).__name__}). Inspect main and PR state before retrying.")

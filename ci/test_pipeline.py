@@ -21,7 +21,9 @@ class Planning(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("sys.stdout", io.StringIO()))
         self.enterContext(patch.dict(p.ENV, GITHUB_SHA=REV, GITHUB_EVENT_NAME="schedule",
-                                     BOOTSTRAP="false"))
+                                     BOOTSTRAP="false", AUTO_FOLLOW="enabled", CAPACITY_ONLY="false",
+                                     GITHUB_ACTOR="tusx", GITHUB_TRIGGERING_ACTOR="tusx",
+                                     PROMOTE_STABLE="enabled", GITHUB_RUN_ATTEMPT="1"))
         self.enterContext(patch.object(p, "upstream", return_value=A))
         self.enterContext(patch.object(p, "registry", return_value=b"stable"))
         self.verify = self.enterContext(patch.object(p, "verify"))
@@ -105,6 +107,10 @@ class Planning(unittest.TestCase):
 
 
 class Release(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(p.ENV, AUTO_FOLLOW="enabled", GITHUB_EVENT_NAME="schedule",
+                                     GITHUB_RUN_ATTEMPT="1"))
+
     def test_guest_service_name(self):
         script = Path(__file__).with_name("vm.sh").read_text()
         units = re.findall(r"--karg\s+systemd\.wants=(\S+\.service)\s", script)

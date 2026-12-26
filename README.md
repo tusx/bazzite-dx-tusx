@@ -44,6 +44,43 @@ This image has no separate game certification. Eligibility can change.
   Reboot after applying changes and rerun the diagnostic. The recipe leaves
   boot arguments and firmware settings alone and installs no anti-cheat service.
 
+## Choose what gets built
+
+**Manual by default.** Merging code or a lock does not start an image
+build unless the owner enables Auto Follow. A skipped workflow entry
+can still appear. Discovery can propose inputs independently of builds.
+
+In GitHub, open **Settings → Secrets and variables → Actions → Variables**.
+Choose **New repository variable**, or the pencil beside an existing one,
+enter the name and value, then save. These are repository variables.
+Keep signing secrets in their existing protected environments.
+
+| Variable | Effect |
+| --- | --- |
+| `ZERO_SPEND_CONFIRMED=true` | Required after verifying the free public runner and billing setup. |
+| `IMAGE_CI=enabled` | Allows proposals and image planning. |
+| `AUTO_FOLLOW=enabled` | Opt in to main push and daily builds. Delete it or set `disabled` for manual builds. Only exact lowercase `enabled` opts in. |
+| `PROMOTE_STABLE=enabled` | Allows a verified release. It cannot start a build by itself. Use `paused` for an incident hold. |
+| `AUTO_MERGE_LOCKS=enabled` | Optional merge of an owner-approved RPM-only update while following. Delete it or set `disabled` to merge manually. |
+
+**Build once.** As `@tusx`, check the intended merge SHA on main. Go to
+**Actions → Build and verify Bazzite DX TUSX → Run workflow**, select
+**main**, uncheck **Capacity check only** and leave **bootstrap** off
+for an existing release. Leave **Publish verified build to stable**
+unchecked to test a candidate, or check it to authorize publication
+after all gates pass. Click **Run workflow**. Check the run's SHA.
+Only the owner can dispatch or rerun a manual build. Unchanged inputs
+still skip the build. A candidate-only test uploads a signed test image
+and leaves stable untouched. A later release dispatch runs fresh checks.
+
+**Follow or freeze the public channel.** To automatically deliver future
+reviewed changes, verify current main, set `PROMOTE_STABLE=enabled` and
+set `AUTO_FOLLOW=enabled`. Turn Auto Follow off before merging if you
+want to choose exactly when to build again. Variable changes do not
+cancel queued or running jobs. Review those separately. Existing machines
+tracking `:stable` still receive any release published manually.
+A machine tracking a digest stays on that digest until switched.
+
 ## Release controls
 
 The [Universal Blue template](https://github.com/ublue-os/image-template)
@@ -88,8 +125,8 @@ branches, unreviewed changes and unauthorized deployments.
    bootstrap. Inspect all evidence.
 5. Only after release approval, set `PROMOTE_STABLE=enabled`. The first
    release needs another full initial dispatch with `allow_release=true`.
-   Scheduled and main push jobs then promote automatically after all
-   checks pass. Manual runs require explicit release permission each time.
+   Scheduled and main push jobs require the additional Auto Follow opt-in.
+   Manual runs require explicit release permission each time.
    Existing stable signatures are mandatory after bootstrap. No calendar
    renewal is required. GitHub can [disable the schedule after 60 inactive days](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows).
    Re-enable it if that happens. Update pinned inputs when dependencies or
@@ -105,7 +142,7 @@ Keep human write access limited to the owner and designated collaborator.
 Require owner review, review of the latest push, no unauthorized bypass
 and main-only signing environments. CODEOWNERS alone cannot enforce access.
 
-1. **Discover.** With CI enabled, *Propose reviewed image inputs* runs daily
+1. **Discover.** With CI enabled and no hold, *Propose reviewed image inputs* runs daily
    or by owner dispatch on main. Leave `from_main` empty for the latest
    signed DX and Fedora transaction. A read-only job downloads the base
    and uses [DNF5 store](https://dnf5.readthedocs.io/en/latest/commands/install.8.html)
@@ -113,8 +150,8 @@ and main-only signing environments. CODEOWNERS alone cannot enforce access.
    against the Fedora release key in DX. Mergerfs stays pinned until a
    separate reviewed lock edit verifies both replacement hashes. This
    daily check can pull a full base even when unchanged. It builds no image.
-2. **Review.** A changed lock goes to a separate job with only repository
-   contents write access. It validates the data and creates a new
+2. **Review.** A changed lock goes to a separate job with repository
+   contents write and pull request read access. It validates the data and creates a new
    `updates/inputs-…` branch, never force-updating an existing branch.
    No bot PR or approval permission is needed. In the job summary, check
    the main and branch SHAs, lock hash and compare link. Confirm the
@@ -130,36 +167,75 @@ and main-only signing environments. CODEOWNERS alone cannot enforce access.
    installed RPM set with the allowed additions. Missing files, removals,
    implicit upgrades or extra packages fail closed. If inputs have expired
    from mirrors, select a retained signed release or review a new proposal.
-4. **Pause.** Set `PROMOTE_STABLE=paused` to hold automatic builds and
-   promotion. Review already running jobs separately. New lock proposals
-   can still appear and manual candidate tests remain available. Disable
-   `IMAGE_CI` too to suspend scheduled proposals and image planning. Neither
-   setting stops a host's updater or removes a staged deployment.
-5. **Select a commit.** On current main, run the proposal workflow with
-   `from_main` set to a full SHA from `git log --first-parent origin/main`.
-   Only that revision's validated lock is restored via the same PR review.
-   An unmerged commit, a side parent or an older revision without a lock
-   cannot supply a lock. No historical workflow runs. The new image uses
-   today's checks and its new merge revision for provenance. To recover
-   the actual bytes of a previous release use its signed digest and the
-   rollback procedure below. For a code regression review a separate
-   targeted revert, keeping security controls intact.
-6. **Resume.** Verify the intended lock and code on main, merge a fresh
-   proposal if necessary, restore `IMAGE_CI=enabled` and test manually
-   with `capacity_only=false` and `allow_release=false`. After reviewing
-   results set `PROMOTE_STABLE=enabled`. Wait for the next plan or run
-   a fresh main dispatch with release allowed. Only merged main is
-   followed. Open proposals never change the published channel.
+4. **Select an older commit without a security hold.** Turn off Auto Follow.
+   Go to **Actions → Propose reviewed image inputs → Run workflow**.
+   Select **main**, leave **Check for an owner-approved RPM-only PR**
+   unchecked and enter the full reviewed main SHA under **Optional full
+   first-parent main commit** (`from_main`). Click **Run workflow**.
+   Follow the compare link in the job summary and use the same PR review.
+   Only that commit's lock is restored. The owner then runs **Build once**
+   on the new main revision. No prior workflow runs. Unmerged commits,
+   side parents and commits without a lock cannot supply one. For an exact
+   earlier image use a retained release digest. For a code regression
+   review a targeted revert preserving current security controls.
+5. **Security hold.** Set `PROMOTE_STABLE=paused` and disable Auto Follow.
+   The hold stops proposal writes, automated merges, automatic builds and
+   normal promotion. Owner candidate tests and security rollback remain
+   available. It leaves host timers and staged deployments alone.
+6. **Recover a historical lock while paused.** Keep the hold set. Have
+   `1tera-byte` follow the first parent from current main to the reviewed
+   commit in GitHub. The read-only command
+   `gh api repos/tusx/bazzite-dx-tusx/commits/main --jq '.parents[0].sha'`
+   shows the previous main SHA. Repeat with each SHA in place of `main`.
+   At the verified revision use **Browse files → build_files →
+   inputs.lock.json → Raw**. Copy only that lock into the same file
+   on a fresh branch from current main and open a recovery PR. Compare
+   the lock blob with the original, verify the single-file diff and review
+   versions and advisories. Have the owner approve and merge. No historical
+   code is needed. Run **Build once** with publication off while still
+   paused. Expired RPMs require a corrected lock or retained release.
+7. **Resume.** Review main, the candidate and the incident resolution.
+   Keep Auto Follow off, restore `PROMOTE_STABLE=enabled` and authorize a
+   fresh manual release. Only turn Auto Follow back on if desired. Open
+   proposals never change the published channel.
+
+### Optional approved RPM merges
+
+The owner can opt in using both automation switches above with promotion
+enabled. Have `1tera-byte` open the generated PR. Review the exact head
+in **Files changed → Review changes → Approve → Submit review** as
+`@tusx`. The next daily proposal run can merge it. To check sooner, run
+**Propose reviewed image inputs** on main, leave the commit field empty
+and check **Check for an owner-approved RPM-only PR**.
+
+A fresh resolver must reproduce the exact lock-only tree on current main.
+The writer checks the signed bot commit, both refs, one parent, one changed
+file, same-repository PR author, clean merge status, protected main,
+expected CODEOWNERS and the owner's latest review on that exact head.
+A new base, Fedora release, mergerfs, added or removed package name,
+same-version repack, historical selection or workflow edit requires a
+human merge. Review version ordering and advisories before approving.
+
+The workflow requests a normal GitHub merge using the expected head SHA.
+It cannot approve PRs or bypass protection. Leave bot PR creation and
+approval disabled. No native auto-merge setting is needed. The
+[merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
+cannot atomically pin the base as well. Avoid concurrent main edits.
+The workflow checks both resulting parents and the tree. On failure
+inspect main before retrying and pause promotion if unsure. A merge with
+[`GITHUB_TOKEN`](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
+normally suppresses the push run. The next eligible daily plan or owner
+dispatch checks the new main revision.
 
 ### When the image rebuilds
 
-A push changing only `.github/CODEOWNERS`, the root `README.md`, or both
+With Auto Follow enabled, a push changing only `.github/CODEOWNERS`, the root `README.md`, or both
 skips the workflow. Every other path counts, including license files,
 `NOTICE`, scripts, workflows and new files. Mixed pushes still run the
 planner. Keep these two exceptions aligned with the workflow if the
 build context changes.
 
-Daily and manual image checks verify the locked upstream digest and the
+Eligible daily and manual image checks verify the locked upstream digest and the
 stable release signature. The planner verifies the base and source
 revision labels against the signed claims before comparing trees. An
 unchanged base and identical source revision skip the build immediately.
@@ -172,7 +248,7 @@ A merged lock change, other source differences, incomplete labels
 or unavailable Git history request a full build. A failed signature or
 claim check stops the run. The final freshness check still requires the
 exact main revision, so even a documentation merge during a build can
-block promotion. The next scheduled plan rechecks the outstanding changes.
+block promotion. The next eligible plan rechecks the outstanding changes.
 
 ### Isolation and remaining risks
 
@@ -284,6 +360,30 @@ Verify the exact staged digest and `containerPolicy` before a planned
 reboot. Check the booted and rollback digests afterwards. For a deliberate
 freeze on a retained release, use the verified digest switch described
 below and switch back to signed `:stable` after remediation.
+
+### Pin or follow on one machine
+
+These commands assume a compatible x86-64 atomic host, working Secure
+Boot and the verified repository-specific release policy above. Keep
+a known-good deployment pinned. Verify the chosen digest and provenance
+again before each change. Choose one interface and one target at a time.
+No source checkout is needed to switch an already trusted installation.
+
+| Goal | Bazzite with bootc | Compatible Silverblue with rpm-ostree OCI support |
+| --- | --- | --- |
+| Inspect | `bootc status --json` | `rpm-ostree status -v` |
+| Select a verified release | `sudo bootc switch --retain --enforce-container-sigpolicy "$image@$digest"` | `sudo rpm-ostree rebase "ostree-image-signed:docker://$image@$digest"` |
+| Follow verified stable | `sudo bootc switch --retain --enforce-container-sigpolicy "$image:stable"` | `sudo rpm-ostree rebase "ostree-image-signed:docker://$image:stable"` |
+| Stage an update while following | `sudo bootc upgrade` | `sudo rpm-ostree upgrade` |
+| Select the prior deployment | `sudo bootc rollback` | `sudo rpm-ostree rollback` |
+
+This changes the OS deployment. It is not a per-package install.
+For [rpm-ostree signed origins](https://coreos.github.io/rpm-ostree/container/)
+confirm the signed origin and staged digest using `rpm-ostree status -v`.
+For bootc confirm `containerPolicy` and the staged digest. Stop if trust,
+compatibility, the origin or the digest cannot be verified. Review the
+staged deployment before rebooting, then verify the booted digest and
+rollback entry. Host commands do not change public tags or repository CI.
 
 ## Emergency security rollback
 

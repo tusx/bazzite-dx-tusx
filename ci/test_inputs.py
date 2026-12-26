@@ -97,7 +97,8 @@ class Inputs(unittest.TestCase):
         self.assertIn('-nic "$nic"', script)
         proposal = (flows / "propose-inputs.yml").read_text()
         self.assertNotIn("secrets.", proposal)
-        self.assertNotIn("pull-requests:", proposal)
+        self.assertNotIn("pull-requests: write", proposal)
+        self.assertIn("pull-requests: read", proposal)
         self.assertNotIn("contents: write", proposal.split("\n  proposal-branch:")[0])
 
 

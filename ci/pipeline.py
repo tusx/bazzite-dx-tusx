@@ -193,7 +193,23 @@ def output(**values):
             print(f"{name}={value}", file=stream)
 
 
+def authorize_build(*, publish=False):
+    # Expression equality ignores case. Require the exact opt-in here too.
+    event = ENV.get("GITHUB_EVENT_NAME")
+    if event == "workflow_dispatch":
+        require(ENV.get("GITHUB_ACTOR") == ENV.get("GITHUB_TRIGGERING_ACTOR") == "tusx"
+                and ENV.get("CAPACITY_ONLY") == "false", "owner build dispatch required")
+        if publish:
+            require(ENV.get("ALLOW_RELEASE") == "true", "manual publication not authorized")
+    else:
+        require(event in ("push", "schedule") and ENV.get("AUTO_FOLLOW") == "enabled"
+                and ENV.get("PROMOTE_STABLE", "").lower() != "paused"
+                and (ENV.get("GITHUB_RUN_ATTEMPT") == "1" or ENV.get("GITHUB_TRIGGERING_ACTOR") == "tusx"),
+                "automatic builds disabled or unauthorized rerun")
+
+
 def plan():
+    authorize_build()
     base, old = upstream(), prior(planning=True)
     if old:
         config = json.loads(subprocess.check_output(
@@ -291,6 +307,7 @@ def freshness():
 
 def promote():
     require(ENV.get("PROMOTE_STABLE") == "enabled", "release disabled")
+    authorize_build(publish=True)
     require(ENV["PROOF"] == ENV["CANDIDATE"] and
             ENV["ROLLBACK"] == (ENV["OLD"] or ENV["BASE_SHA"]), "missing VM results")
     validate()
@@ -307,6 +324,8 @@ def promote():
 def main():
     guard(ENV)
     command = sys.argv[1]
+    if command in ("build", "public-gate", "sign-test", "validate"):
+        authorize_build()
     if command == "guard":
         print("Public hosted runner gate passed")
     elif command == "space":

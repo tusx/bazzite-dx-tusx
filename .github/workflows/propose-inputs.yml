@@ -4,6 +4,10 @@ on:
     - cron: '17 5 * * *'
   workflow_dispatch:
     inputs:
+      merge_approved:
+        description: Check for an owner-approved RPM-only PR if both automation switches are enabled
+        type: boolean
+        default: false
       from_main:
         description: Optional full first-parent main commit to restore only its input lock
         required: false
@@ -25,6 +29,7 @@ jobs:
       github.repository == 'tusx/bazzite-dx-tusx' &&
       github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' &&
       vars.ZERO_SPEND_CONFIRMED == 'true' && vars.IMAGE_CI == 'enabled' &&
+      vars.PROMOTE_STABLE != 'paused' &&
       (github.event_name == 'schedule' ||
        (github.event_name == 'workflow_dispatch' && github.actor == 'tusx' && github.triggering_actor == 'tusx'))
     runs-on: ubuntu-26.04
@@ -50,15 +55,20 @@ jobs:
 
   proposal-branch:
     needs: resolve
-    if: needs.resolve.outputs.proposal != ''
+    if: needs.resolve.outputs.proposal != '' && vars.PROMOTE_STABLE != 'paused'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: write
+      pull-requests: read
     steps:
       - *checkout
-      - name: Create a lock-only review branch
+      - name: Propose a lock and check optional approved RPM merge
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTO_FOLLOW: ${{ vars.AUTO_FOLLOW }}
+          AUTO_MERGE_LOCKS: ${{ vars.AUTO_MERGE_LOCKS }}
+          PROMOTE_STABLE: ${{ vars.PROMOTE_STABLE }}
+          MERGE_APPROVED: ${{ inputs.merge_approved || false }}
           PROPOSAL: ${{ needs.resolve.outputs.proposal }}
         run: python3 -B ci/propose.py publish
