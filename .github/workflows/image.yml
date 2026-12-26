@@ -145,6 +145,7 @@ jobs:
           free=$(df -B1 --output=avail /var/lib | tail -1)
           context=$(bash ci/context.sh)
           { sudo env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin podman build --network=none --http-proxy=false --format oci --pull=always --layers=false \
+            --label "io.tusx.inputs.run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --build-arg "BASE=ghcr.io/ublue-os/bazzite-dx@$BASE_SHA" \
             --build-arg "DIGEST=$BASE_SHA" --build-arg "REVISION=$GITHUB_SHA" \
             --build-arg "LOCK_SHA=$LOCK_SHA" --build-arg "SNAPSHOT_SHA=$SNAPSHOT_SHA" \

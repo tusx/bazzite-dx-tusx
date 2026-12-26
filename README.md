@@ -59,7 +59,7 @@ Keep signing secrets in their existing protected environments.
 | --- | --- |
 | `ZERO_SPEND_CONFIRMED=true` | Required after verifying the free public runner and billing setup. |
 | `IMAGE_CI=enabled` | Allows proposals and image planning. |
-| `AUTO_FOLLOW=enabled` | Opt in to main push and daily builds. Delete it or set `disabled` for manual builds. Only exact lowercase `enabled` opts in. |
+| `AUTO_FOLLOW=enabled` | Opt in to main push and daily builds. Each new automatic stable promotion also gets a numbered GitHub Latest release. Delete it or set `disabled` for manual builds. Only exact lowercase `enabled` opts in. |
 | `PROMOTE_STABLE=enabled` | Allows a verified release. It cannot start a build by itself. Use `paused` for an incident hold. |
 | `FOLLOW_DX` | Unset or `enabled` tracks compatible signed DX stable updates in `packages` by default. Set `disabled` to freeze the base while checking RPMs. |
 | `FOLLOW_PACKAGES=enabled` | Automatic builds use the latest verified `packages` snapshot. Otherwise they use main's reviewed lock. |
@@ -88,7 +88,10 @@ cancel queued or running jobs. Review those separately. Existing machines
 tracking `:stable` still receive any release published manually.
 A machine tracking a digest stays on that digest until switched.
 
-**Version a promoted image.** Follow [Version a tested image](RELEASES.md).
+**Version a promoted image.** With Auto Follow and promotion enabled,
+a successful automatic stable promotion triggers [automatic versioning](RELEASES.md#automatic-latest-releases).
+Check **Actions → Version a tested image** and the [Latest release](https://github.com/tusx/bazzite-dx-tusx/releases/latest).
+A manual image dispatch always uses [manual versioning](RELEASES.md#manual-builds-and-releases).
 Copy `build_run` and `image_digest` from the verified promotion summary.
 Choose `release_kind` and leave `publish_version` blank to preview. Only
 the owner can confirm the exact proposed version after the full run passes.
