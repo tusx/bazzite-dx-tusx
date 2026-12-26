@@ -4,7 +4,12 @@
 set -Eeuo pipefail
 cd "$CREDENTIALS_DIRECTORY"
 read -r phase expected a b fingerprint nonce persist < request
-exec 3>&1
+for _ in {1..30}; do
+    if [[ -c /dev/virtio-ports/org.test.proof ]]; then break; fi
+    sleep 1
+done
+test -c /dev/virtio-ports/org.test.proof
+exec 3>/dev/virtio-ports/org.test.proof
 exec >/run/rehearsal.log 2>&1
 stage=init
 mark() { stage=$1; printf '\nMARK %s\n' "$stage" >&3; }
@@ -19,6 +24,10 @@ failed() {
         layer manifest storage containers ostree mismatch x509 authorized checksum \
         malformed corrupt space selinux 'not-found'; do
         if grep -qi "$token" /run/rehearsal.log; then echo "MARK diagnostic-$token" >&3; fi
+    done
+    for unit in display-manager bazzite-hardware-setup initial-setup uupd; do
+        state=$(systemctl show "$unit.service" -p ActiveState --value)
+        if [[ $state =~ ^[a-z-]+$ ]]; then echo "MARK $unit-$state" >&3; fi
     done
     sleep 2
     systemctl --no-block poweroff
@@ -39,7 +48,8 @@ mark firewall
 systemctl is-enabled --quiet uupd.timer
 mark timer-enabled
 systemctl is-active --quiet uupd.timer
-for _ in {1..60}; do
+if grep -qw bluetooth.disable_ertm=1 /proc/cmdline; then mark bluetooth-arg; fi
+for _ in {1..130}; do
     if systemctl is-active --quiet display-manager.service; then break; fi
     sleep 1
 done
@@ -69,6 +79,9 @@ case "$phase" in
         printf '%s registry.test\n' "$gateway" >> /etc/hosts
         install -Dm644 ca /etc/containers/certs.d/registry.test:5443/ca.crt
         restorecon -RF /etc/containers/certs.d
+        install -Dm644 ca /etc/pki/ca-trust/source/anchors/rehearsal.crt
+        restorecon /etc/pki/ca-trust/source/anchors/rehearsal.crt
+        update-ca-trust
         bash trust "$CREDENTIALS_DIRECTORY/testkey" "$fingerprint"
         mark trust-installed
         mkdir -p /etc/uupd

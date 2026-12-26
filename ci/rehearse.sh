@@ -35,13 +35,14 @@ RUN printf 'B\n' > /usr/lib/rehearsal-release && bootc container lint
 DELTA
 { sudo podman build --format oci --pull=never --layers=false -t localhost/rehearsal:b delta; } >current.log 2>&1
 step install-verified-base
+# Mirror the argument bazzite-hardware-setup otherwise adds with a first-boot reboot.
 mkdir disk
 truncate -s 64G disk/guest.raw
 { sudo podman run --rm --privileged --pid=host --ipc=host --pull=missing \
     -v /var/lib/containers:/var/lib/containers -v /dev:/dev -v "$work/disk:/disk" \
     "$base" bootc install to-disk --via-loopback --generic-image --filesystem ext4 \
     --enforce-container-sigpolicy --target-imgref "$base" \
-    --karg systemd.wants=g.service --karg console=tty0 --karg console=ttyS0,115200n8 \
+    --karg systemd.wants=g.service --karg bluetooth.disable_ertm=1 --karg console=tty0 --karg console=ttyS0,115200n8 \
     /disk/guest.raw; } >current.log 2>&1
 test -w disk/guest.raw
 step firmware
@@ -112,7 +113,7 @@ channel() {
 cat > unit <<'UNIT'
 [Unit]
 ConditionPathExists=!/etc/initrd-release
-After=network-online.target firewalld.service
+After=network-online.target firewalld.service uupd.timer
 Wants=network-online.target
 [Service]
 Type=oneshot
@@ -124,9 +125,8 @@ ImportCredential=check
 ImportCredential=testkey
 ImportCredential=ca
 ExecStart=/usr/bin/bash %d/guest
-StandardOutput=tty
+StandardOutput=journal
 StandardError=journal
-TTYPath=/dev/ttyS1
 UNIT
 declare -A seen=()
 persist=$(openssl rand -hex 16)
@@ -148,7 +148,8 @@ for phase in base first update second rollback; do
         -drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
         -drive if=pflash,unit=1,format=raw,file=vars.fd \
         -drive if=virtio,format=raw,file=disk/guest.raw -nic user,model=virtio-net-pci \
-        -serial "file:$phase.console" -serial "file:$phase.serial" \
+        -serial "file:$phase.console" -device virtio-serial-pci \
+        -chardev "file,id=proof,path=$phase.serial" -device virtserialport,chardev=proof,name=org.test.proof \
         -fw_cfg name=opt/io.systemd.credentials/systemd.extra-unit.g.service,file=unit \
         -fw_cfg name=opt/io.systemd.credentials/guest,file=guest \
         -fw_cfg name=opt/io.systemd.credentials/request,file=request \
@@ -179,7 +180,7 @@ for phase in base first update second rollback; do
     wait "$vm"
     events
     echo "Serial bytes $(wc -c < "$phase.serial")"
-    grep -Eio "security violation|kernel panic|emergency mode|watchdog|shutdown|powering off|rebooting|systemd-shutdown|failed to start g.service|g.service: [a-z]+|systemd-coredump|oom-kill" "$phase.console" | tail -12 || true
+    grep -Eio "security violation|kernel panic|emergency mode|watchdog|shutdown|powering off|rebooting|restarting system|power down|systemd-shutdown|failed to start g.service|g.service: [a-z]+|systemd-coredump|oom-kill" "$phase.console" | tail -12 || true
     echo "Boot time ${elapsed}s, free disk bytes $(df --output=avail -B1 . | tail -1)"
     boot=$(tr -d '\r' < "$phase.serial" | grep -Eo 'PASS [a-f0-9]{32} [a-z]+ sha256:[a-f0-9]{64} [0-9a-f-]{36}' | awk -v n="$nonce" -v p="$phase" -v d="$expected" \
         'NF==5 && $1=="PASS" && $2==n && $3==p && $4==d { print $5 }')
