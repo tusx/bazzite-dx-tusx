@@ -18,6 +18,7 @@ class Recovery(unittest.TestCase):
         self.images = {}
         self.good = self.image(1)
         self.bad = self.image(2)
+        self.enterContext(patch.object(r.snapshots, "tip", return_value=""))
         self.tag = self.bad
         self.puts = []
         self.enterContext(patch.dict(p.ENV, dict(
@@ -34,9 +35,11 @@ class Recovery(unittest.TestCase):
         self.verify = self.enterContext(patch.object(p, "verify"))
         self.enterContext(patch.object(p, "sign", side_effect=AssertionError))
 
-    def image(self, day):
+    def image(self, day, *, channel=None):
         labels = {"org.opencontainers.image.revision": str(day)*64,
                   "org.opencontainers.image.base.digest": "sha256:" + str(day)*64}
+        if channel:
+            labels["io.tusx.inputs.channel"] = channel
         config = json.dumps({"created": f"2026-01-0{day}T00:00:00Z", "config": {"Labels": labels}}).encode()
         raw = json.dumps({"mediaType": p.MEDIA, "config": {"digest": p.digest(config)}}).encode()
         sha = p.digest(raw)
@@ -73,8 +76,9 @@ class Recovery(unittest.TestCase):
         self.assertIn("inputs.apply && vars.PROMOTE_STABLE == 'paused'", workflow)
         main = (Path(__file__).parents[1] / ".github/workflows/image.yml").read_text()
         self.assertIn("group: image-release", main)
-        self.assertIn("github.event_name == 'workflow_dispatch' || vars.PROMOTE_STABLE != 'paused'",
-                      main.split("  plan:")[1].split("  build:")[0])
+        plan = main.split("  plan:")[1].split("  build:")[0]
+        self.assertIn("github.event_name == 'workflow_dispatch' && !inputs.capacity_only", plan)
+        self.assertIn("vars.AUTO_FOLLOW == 'enabled' && vars.PROMOTE_STABLE != 'paused'", plan)
         self.assertIn("vars.PROMOTE_STABLE == 'enabled'", main.split("  promote:")[1])
 
     def test_apply_checks_both_releases_and_reads_back_anonymously(self):
@@ -102,6 +106,13 @@ class Recovery(unittest.TestCase):
                          ("OLD", self.good), ("CANDIDATE", self.image(3))):
             with self.subTest(field=key):
                 self.blocked(**{key: bad})
+
+    def test_security_tag_image_is_ineligible_for_stable_recovery(self):
+        self.blocked(CANDIDATE=self.image(1, channel="security"))
+
+    def test_denied_recovery_base_never_retagged(self):
+        with patch.object(r.dx, "state", return_value=r.dx.Policy(True, ("sha256:" + "1"*64,), 20)):
+            self.blocked()
 
     def test_broken_signature_or_claims(self):
         for result in ([ValueError("bad signature")], [None, ValueError("candidate only")]):

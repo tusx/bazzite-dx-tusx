@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: Version a tested image
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Successful Build and verify run ID on main (digits only)
+        type: string
+        required: true
+      image_digest:
+        description: Full tested channel manifest digest (sha256 and 64 lowercase hex digits)
+        type: string
+        required: true
+      release_kind:
+        description: Auto detects an upstream change or a patch. Choose tusx for a new custom series.
+        type: choice
+        options: [auto, tusx, upstream, patch, security, rollback]
+        default: auto
+      publish_version:
+        description: Leave blank to preview. Enter the exact proposed vX.Y.Z to create the GitHub release.
+        type: string
+        default: ''
+
+permissions: {}
+concurrency:
+  group: image-release
+  cancel-in-progress: false
+env:
+  VISIBILITY: ${{ github.event.repository.visibility }}
+  ZERO_SPEND_CONFIRMED: ${{ vars.ZERO_SPEND_CONFIRMED }}
+  PROMOTE_STABLE: ${{ vars.PROMOTE_STABLE }}
+  SECURITY_CHANNEL: ${{ vars.SECURITY_CHANNEL }}
+  BUILD_RUN: ${{ inputs.build_run }}
+  IMAGE_DIGEST: ${{ inputs.image_digest }}
+  RELEASE_KIND: ${{ inputs.release_kind }}
+  PUBLISH_VERSION: ${{ inputs.publish_version }}
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'tusx/bazzite-dx-tusx' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && github.event.repository.visibility == 'public' &&
+      github.actor == 'tusx' && github.triggering_actor == 'tusx' &&
+      vars.ZERO_SPEND_CONFIRMED == 'true' && vars.PROMOTE_STABLE == 'enabled'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      attestations: read
+      packages: read
+    outputs:
+      proof: ${{ steps.plan.outputs.proof }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s ci
+      - env:
+          TEST_PUBLIC_B64: ${{ secrets.TEST_PUBLIC_B64 }}
+          RELEASE_PUBLIC_B64: ${{ secrets.RELEASE_PUBLIC_B64 }}
+        run: bash ci/setup.sh
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B ci/version_release.py verify
+
+  publish:
+    if: >-
+      success() && inputs.publish_version != '' && vars.PROMOTE_STABLE == 'enabled' &&
+      github.actor == 'tusx' && github.triggering_actor == 'tusx' && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - *checkout
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_PROOF: ${{ needs.verify.outputs.proof }}
+        run: python3 -B ci/version_release.py publish

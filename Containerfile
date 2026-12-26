@@ -14,7 +14,13 @@ LABEL org.opencontainers.image.title="Bazzite DX TUSX" \
       org.opencontainers.image.description="KDE desktop and development tools" \
       org.opencontainers.image.licenses="GPL-3.0-only AND Apache-2.0"
 ARG DIGEST
-LABEL org.opencontainers.image.base.digest="${DIGEST}"
+ARG LOCK_SHA
+ARG SNAPSHOT_SHA
+ARG RELEASE_CHANNEL
+LABEL org.opencontainers.image.base.digest="${DIGEST}" \
+      io.tusx.inputs.lock="${LOCK_SHA}" \
+      io.tusx.inputs.snapshot="${SNAPSHOT_SHA}" \
+      io.tusx.inputs.channel="${RELEASE_CHANNEL}"
 RUN --mount=type=bind,from=ctx,source=/,target=/ctx \
     --mount=type=tmpfs,dst=/var/cache \
     --mount=type=tmpfs,dst=/var/log \

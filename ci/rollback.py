@@ -6,7 +6,9 @@ import subprocess
 import sys
 import urllib.error
 
+import dx
 import pipeline as p
+import snapshots
 
 
 def authorize(mode):
@@ -36,11 +38,14 @@ def release(sha):
     p.require(p.digest(config) == json.loads(raw)["config"]["digest"], "config mismatch")
     image = json.loads(config)
     labels = image["config"]["Labels"]
+    p.require(labels.get("io.tusx.inputs.channel", "stable") == "stable", "stable recovery only")
     base = p.checked(labels["org.opencontainers.image.base.digest"])
     revision = labels["org.opencontainers.image.revision"]
     p.require(p.REVISION.fullmatch(revision), "invalid release revision")
     p.verify(p.IMAGE, sha, "release.pub", {"base": base, "revision": revision})
     p.verify_provenance(sha, revision)
+    if sha == p.ENV["CANDIDATE"]:
+        p.require(base not in dx.state(snapshots.tip()).rejected, "rejected DX recovery base")
     created = datetime.fromisoformat(image["created"])
     p.require(created.tzinfo is not None, "missing timestamp offset")
     print("Verified release", sha, "revision", revision, "base", base)

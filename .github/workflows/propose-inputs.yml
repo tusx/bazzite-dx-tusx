@@ -1,0 +1,116 @@
+name: Maintain package snapshots
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      dx_action:
+        description: Maintain, restore a prior signed snapshot and hold, or resume a fixed upstream
+        type: choice
+        options: [maintain, rollback, resume]
+        default: maintain
+      expected_packages:
+        description: Rollback or resume only. Exact current packages branch commit
+        type: string
+        default: ''
+      expected_dx:
+        description: Full sha256 digest. Affected current base for rollback or fixed DX stable for resume
+        type: string
+        default: ''
+      rollback_to:
+        description: Rollback only. Full earlier packages commit or reviewed main lock
+        type: string
+        default: ''
+      remove_packages:
+        description: Remove optional groups, comma-separated nodejs,syncthing,mergerfs
+        type: string
+        default: ''
+      restore_packages:
+        description: Restore optional groups, comma-separated nodejs,syncthing,mergerfs
+        type: string
+        default: ''
+      restore_snapshot:
+        description: Restore source. Use main, latest for fresh resolution, or a full packages SHA
+        type: string
+        default: ''
+      merge_approved:
+        description: Also propose a main lock PR branch or check an existing approved RPM-only PR
+        type: boolean
+        default: false
+      from_main:
+        description: Optional full first-parent main commit to restore only its input lock
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+concurrency:
+  group: image-input-proposals
+  cancel-in-progress: false
+env:
+  VISIBILITY: ${{ github.event.repository.visibility }}
+  ZERO_SPEND_CONFIRMED: ${{ vars.ZERO_SPEND_CONFIRMED }}
+  DX_ACTION: ${{ inputs.dx_action || 'maintain' }}
+  EXPECTED_PACKAGES: ${{ inputs.expected_packages || '' }}
+  EXPECTED_DX: ${{ inputs.expected_dx || '' }}
+  ROLLBACK_TO: ${{ inputs.rollback_to || '' }}
+  FOLLOW_DX: ${{ vars.FOLLOW_DX }}
+  PROMOTE_STABLE: ${{ vars.PROMOTE_STABLE }}
+  REMOVE_PACKAGES: ${{ inputs.remove_packages || '' }}
+  RESTORE_PACKAGES: ${{ inputs.restore_packages || '' }}
+  RESTORE_SNAPSHOT: ${{ inputs.restore_snapshot || '' }}
+  MERGE_APPROVED: ${{ inputs.merge_approved || false }}
+  FROM_MAIN: ${{ inputs.from_main || '' }}
+
+jobs:
+  resolve:
+    if: >-
+      github.repository == 'tusx/bazzite-dx-tusx' &&
+      github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' &&
+      vars.ZERO_SPEND_CONFIRMED == 'true' && vars.IMAGE_CI == 'enabled' &&
+      (vars.PROMOTE_STABLE != 'paused' || inputs.dx_action == 'rollback' || inputs.remove_packages != '' || inputs.restore_packages != '') &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && github.actor == 'tusx' && github.triggering_actor == 'tusx'))
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    outputs:
+      proposal: ${{ steps.resolve.outputs.proposal }}
+      previous: ${{ steps.resolve.outputs.previous }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: bash ci/setup.sh upstream-only
+      - if: env.FROM_MAIN == '' && env.DX_ACTION != 'rollback'
+        id: room
+        run: python3 ci/pipeline.py space
+      - if: steps.room.outputs.cleanup == 'true'
+        uses: ublue-os/remove-unwanted-software@695eb75bc387dbcd9685a8e72d23439d8686cba6
+      - id: resolve
+        run: python3 -B ci/propose.py resolve
+
+  proposal-branch:
+    needs: resolve
+    if: >-
+      needs.resolve.outputs.proposal != '' &&
+      (vars.PROMOTE_STABLE != 'paused' || inputs.dx_action == 'rollback' || inputs.remove_packages != '' || inputs.restore_packages != '')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - *checkout
+      - run: bash ci/setup.sh upstream-only
+      - name: Advance data-only package history
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_FOLLOW: ${{ vars.AUTO_FOLLOW }}
+          AUTO_MERGE_LOCKS: ${{ vars.AUTO_MERGE_LOCKS }}
+          PREVIOUS: ${{ needs.resolve.outputs.previous }}
+          PROPOSAL: ${{ needs.resolve.outputs.proposal }}
+        run: python3 -B ci/propose.py publish

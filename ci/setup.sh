@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
+command -v skopeo >/dev/null || { echo "Missing skopeo on hosted runner" >&2; exit 1; }
 get() { curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$1" -o "$2"; }
 get https://github.com/sigstore/cosign/releases/download/v3.1.3/cosign-linux-amd64 "$RUNNER_TEMP/cosign"
 echo "4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71  $RUNNER_TEMP/cosign" | sha256sum -c -

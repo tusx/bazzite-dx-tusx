@@ -21,7 +21,9 @@ class Planning(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("sys.stdout", io.StringIO()))
         self.enterContext(patch.dict(p.ENV, GITHUB_SHA=REV, GITHUB_EVENT_NAME="schedule",
-                                     BOOTSTRAP="false"))
+                                     BOOTSTRAP="false", LOCK_SHA=C, SNAPSHOT_SHA="main", RELEASE_CHANNEL="stable", AUTO_FOLLOW="enabled", CAPACITY_ONLY="false",
+                                     GITHUB_ACTOR="tusx", GITHUB_TRIGGERING_ACTOR="tusx",
+                                     PROMOTE_STABLE="enabled", GITHUB_RUN_ATTEMPT="1"))
         self.enterContext(patch.object(p, "upstream", return_value=A))
         self.enterContext(patch.object(p, "registry", return_value=b"stable"))
         self.verify = self.enterContext(patch.object(p, "verify"))
@@ -30,7 +32,8 @@ class Planning(unittest.TestCase):
         self.released = "e" * 64
 
     def plan(self, paths=b"", *, base=A, revision=None, failure=None):
-        labels = {"org.opencontainers.image.base.digest": base}
+        labels = {"org.opencontainers.image.base.digest": base,
+                  **{"io.tusx.inputs." + k: v for k, v in p.selection().items()}}
         if revision is not None:
             labels["org.opencontainers.image.revision"] = revision
         config = json.dumps({"config": {"Labels": labels}})
@@ -42,26 +45,27 @@ class Planning(unittest.TestCase):
     def test_filters_match_exactly(self):
         workflow = Path(__file__).parents[1] / ".github/workflows/image.yml"
         ignored = workflow.read_text().split("    paths-ignore:\n")[1].split("  schedule:")[0]
-        self.assertEqual(ignored.splitlines(), ["      - '.github/CODEOWNERS'", "      - 'README.md'"])
-        self.assertEqual(p.NON_BUILD_PATHS, {b".github/CODEOWNERS", b"README.md"})
+        self.assertEqual(ignored.splitlines(), ["      - '.github/CODEOWNERS'", "      - 'README.md'",
+                                                 "      - 'SECURITY-UPDATES.md'", "      - 'RELEASES.md'"])
+        self.assertEqual(p.NON_BUILD_PATHS, {b".github/CODEOWNERS", b"README.md", b"SECURITY-UPDATES.md", b"RELEASES.md"})
 
     def test_scheduled_and_manual_skips_use_signed_old_revision(self):
         for event in ("schedule", "workflow_dispatch", "push"):
-            for paths in (b"", b"README.md\0", b".github/CODEOWNERS\0", b".github/CODEOWNERS\0README.md\0"):
+            for paths in (b"", b"README.md\0", b"SECURITY-UPDATES.md\0", b"RELEASES.md\0", b".github/CODEOWNERS\0", b".github/CODEOWNERS\0README.md\0"):
                 with self.subTest(event=event, paths=paths), patch.dict(p.ENV, GITHUB_EVENT_NAME=event):
                     self.verify.reset_mock()
                     self.output.reset_mock()
                     commands = self.plan(paths, revision=self.released)
                     self.assertEqual(self.verify.call_args_list, [
                         call(p.IMAGE, self.old, "release.pub"),
-                        call(p.IMAGE, self.old, "release.pub", {"base": A, "revision": self.released})])
+                        call(p.IMAGE, self.old, "release.pub", {"base": A, "revision": self.released, **p.selection()})])
                     self.assertEqual(commands.call_args_list[1].args[0][-1], self.released)
                     self.assertEqual(commands.call_args.args[0][-3:], [self.released, REV, "--"])
                     self.output.assert_called_once_with(changed="false")
 
     def test_exact_revision_skips_without_git(self):
         self.assertEqual(self.plan(revision=REV).call_count, 1)
-        self.verify.assert_called_with(p.IMAGE, self.old, "release.pub", {"base": A, "revision": REV})
+        self.verify.assert_called_with(p.IMAGE, self.old, "release.pub", {"base": A, "revision": REV, **p.selection()})
         self.output.assert_called_once_with(changed="false")
 
     def test_mixed_changes_build(self):
@@ -71,22 +75,22 @@ class Planning(unittest.TestCase):
             with self.subTest(path=path):
                 self.output.reset_mock()
                 self.plan(b"README.md\0" + path + b"\0.github/CODEOWNERS\0", revision=self.released)
-                self.output.assert_called_once_with(changed="true", base=A, old=self.old)
+                self.output.assert_called_once_with(changed="true", base=A, old=self.old, channel_old=self.old)
 
     def test_upstream_only_builds_without_git(self):
         self.assertEqual(self.plan(base=B, revision=REV).call_count, 1)
-        self.output.assert_called_once_with(changed="true", base=A, old=self.old)
+        self.output.assert_called_once_with(changed="true", base=A, old=self.old, channel_old=self.old)
 
     def test_missing_or_malformed_revision_never_reaches_git(self):
         for revision in (None, "", "d" * 40, "--help", REV + "\n"):
             with self.subTest(revision=revision):
                 self.output.reset_mock()
                 self.assertEqual(self.plan(revision=revision).call_count, 1)
-                self.output.assert_called_once_with(changed="true", base=A, old=self.old)
+                self.output.assert_called_once_with(changed="true", base=A, old=self.old, channel_old=self.old)
 
     def test_unavailable_history_builds(self):
         self.plan(revision=self.released, failure=subprocess.CalledProcessError(128, ["git"]))
-        self.output.assert_called_once_with(changed="true", base=A, old=self.old)
+        self.output.assert_called_once_with(changed="true", base=A, old=self.old, channel_old=self.old)
 
     def test_failed_stable_signature_or_claims_stop_planning(self):
         for failures in ([ValueError("digest")], [None, ValueError("claims")]):
@@ -105,6 +109,10 @@ class Planning(unittest.TestCase):
 
 
 class Release(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(p.ENV, AUTO_FOLLOW="enabled", RELEASE_CHANNEL="stable", GITHUB_EVENT_NAME="schedule",
+                                     GITHUB_RUN_ATTEMPT="1"))
+
     def test_guest_service_name(self):
         script = Path(__file__).with_name("vm.sh").read_text()
         units = re.findall(r"--karg\s+systemd\.wants=(\S+\.service)\s", script)

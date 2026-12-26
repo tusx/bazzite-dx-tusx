@@ -13,6 +13,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 REPO = "tusx/bazzite-dx-tusx"
 IMAGE = "ghcr.io/" + REPO
 BASE = "ghcr.io/ublue-os/bazzite-dx"
@@ -22,7 +24,7 @@ MEDIA = "application/vnd.oci.image.manifest.v1+json"
 REVISION = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 DIGEST = re.compile("sha256:[0-9a-f]{64}")
 # Exact exceptions shared with the push filter. Every other path counts.
-NON_BUILD_PATHS = {b".github/CODEOWNERS", b"README.md"}
+NON_BUILD_PATHS = {b".github/CODEOWNERS", b"README.md", b"SECURITY-UPDATES.md", b"RELEASES.md"}
 ENV = os.environ
 SIGNER = ENV.pop("COSIGN_PRIVATE_KEY", "")
 
@@ -54,6 +56,16 @@ def fetch(request):
         return response.read()
 
 
+def channel():
+    tag = ENV.get("RELEASE_CHANNEL", "stable")
+    require(tag in ("stable", "security"), "unknown channel")
+    if tag == "security":
+        require(ENV.get("SECURITY_CHANNEL") == "enabled" and ENV.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                and ENV.get("GITHUB_ACTOR") == ENV.get("GITHUB_TRIGGERING_ACTOR") == "tusx"
+                and not bootstrap(), "security requires explicit owner dispatch without bootstrap")
+    return tag
+
+
 def registry(image, ref, body=None, *, anonymous=False, if_match=None):
     name = image.removeprefix("ghcr.io/")
     scope = "pull" if body is None else "pull,push"
@@ -69,18 +81,22 @@ def registry(image, ref, body=None, *, anonymous=False, if_match=None):
                                      headers={"Authorization": "Bearer " + token,
                                               "Accept": MEDIA, "Content-Type": MEDIA})
     if body is not None:
-        require(image == IMAGE and ref == "stable" and digest(body) == checked(ENV["CANDIDATE"]),
+        require(image == IMAGE and ref == channel() and digest(body) == checked(ENV["CANDIDATE"]),
                 "unexpected manifest write")
+        expected = ENV["CHANNEL_OLD"] if ref == "security" else ENV["OLD"]
+        if ref == "security":
+            require(ENV.get("PROMOTE_STABLE") == "enabled" and ENV.get("ALLOW_RELEASE") == "true"
+                    and if_match == (expected or None), "security write disabled")
         if if_match is not None:
-            require(checked(if_match) == ENV["OLD"], "wrong precondition")
+            require(checked(if_match) == expected, "wrong precondition")
             request.add_header("If-Match", f'"{if_match}"')
-        if not ENV["OLD"]:
-            require(bootstrap(), "bootstrap required")
+        if not expected:
+            require(ref == "security" or bootstrap(), "bootstrap required")
             request.add_header("If-None-Match", "*")
     try:
         return fetch(request)
     except urllib.error.HTTPError as error:
-        if error.code == 404 and ref == "stable" and image == IMAGE and body is None:
+        if error.code == 404 and ref in ("stable", "security") and image == IMAGE and body is None:
             errors = json.loads(error.read()).get("errors", [])
             if len(errors) == 1 and errors[0].get("code") == "MANIFEST_UNKNOWN":
                 return None
@@ -98,9 +114,14 @@ def verify(image, sha, key, claims=None):
                 for item in result), "identity mismatch")
 
 
-def upstream():
-    data = registry(BASE, "stable")
+def upstream(ref=None):
+    if ref is None:
+        # Release jobs never resolve a moving tag. Recheck the merged lock each time.
+        from build_files.inputs import LOCK, parse
+        ref = parse(Path(ENV.get("SNAPSHOT_LOCK", LOCK)).read_text())["base"]
+    data = registry(BASE, ref)
     sha = digest(data)
+    require(ref == "stable" or checked(ref) == sha, "locked base mismatch")
     verify(BASE, sha, "upstream.pub")
     manifest = json.loads(data)
     require(manifest.get("mediaType", MEDIA) == MEDIA and manifest["layers"] and
@@ -133,8 +154,25 @@ def prior(*, planning=False):
     return sha
 
 
+def security_prior():
+    raw = registry(IMAGE, "security", anonymous=True)
+    if raw is None:
+        # Install the verified stable release as the first rollback baseline only.
+        return prior(), ""
+    sha = digest(raw)
+    verify(IMAGE, sha, "release.pub", {"channel": "security"})
+    return sha, sha
+
+
+def selection():
+    snapshot = ENV["SNAPSHOT_SHA"]
+    require(snapshot == "main" or (len(snapshot) == len(ENV["GITHUB_SHA"]) and REVISION.fullmatch(snapshot)),
+            "invalid snapshot revision")
+    return {"lock": checked(ENV["LOCK_SHA"]), "snapshot": snapshot, "channel": channel()}
+
+
 def claims():
-    return {"base": checked(ENV["BASE_SHA"]), "revision": ENV["GITHUB_SHA"]}
+    return {"base": checked(ENV["BASE_SHA"]), "revision": ENV["GITHUB_SHA"], **selection()}
 
 
 def same_inputs(released, head):
@@ -169,9 +207,16 @@ def current(old, labels, base, head):
             and isinstance(previous_base, str) and DIGEST.fullmatch(previous_base)):
         print("Incomplete release labels, requesting full validation")
         return False
-    # Bind both labels to the same signed stable digest before using either.
-    verify(IMAGE, old, "release.pub", {"base": previous_base, "revision": released})
-    return previous_base == base and same_inputs(released, head)
+    # The original pre-lock stable image remains a valid baseline but cannot skip a new build.
+    signed = {"base": previous_base, "revision": released}
+    previous = {key: labels.get("io.tusx.inputs." + key) for key in ("lock", "snapshot", "channel")}
+    if all(value is None for value in previous.values()):
+        verify(IMAGE, old, "release.pub", signed)
+        return False
+    require(previous["channel"] == channel() and DIGEST.fullmatch(previous["lock"]) and
+            (previous["snapshot"] == "main" or REVISION.fullmatch(previous["snapshot"])), "invalid lock labels")
+    verify(IMAGE, old, "release.pub", {**signed, **previous})
+    return previous == selection() and previous_base == base and same_inputs(released, head)
 
 
 def space():
@@ -186,17 +231,38 @@ def output(**values):
             print(f"{name}={value}", file=stream)
 
 
+def authorize_build(*, publish=False):
+    # Expression equality ignores case. Require the exact opt-in here too.
+    channel()
+    event = ENV.get("GITHUB_EVENT_NAME")
+    if event == "workflow_dispatch":
+        require(ENV.get("GITHUB_ACTOR") == ENV.get("GITHUB_TRIGGERING_ACTOR") == "tusx"
+                and ENV.get("CAPACITY_ONLY") == "false", "owner build dispatch required")
+        if publish:
+            require(ENV.get("ALLOW_RELEASE") == "true", "manual publication not authorized")
+    else:
+        require(event in ("push", "schedule") and ENV.get("AUTO_FOLLOW") == "enabled"
+                and ENV.get("PROMOTE_STABLE", "").lower() != "paused"
+                and (ENV.get("GITHUB_RUN_ATTEMPT") == "1" or ENV.get("GITHUB_TRIGGERING_ACTOR") == "tusx"),
+                "automatic builds disabled or unauthorized rerun")
+
+
 def plan():
-    base, old = upstream(), prior(planning=True)
-    if old:
+    authorize_build()
+    base = upstream()
+    if channel() == "security":
+        old, target = security_prior()
+    else:
+        old = target = prior(planning=True)
+    if target:
         config = json.loads(subprocess.check_output(
             ["skopeo", "inspect", "--config", "docker://" + IMAGE + "@" + old]))
         labels = config["config"].get("Labels") or {}
         if current(old, labels, base, ENV["GITHUB_SHA"]):
-            print("Signed stable has identical build inputs at", labels["org.opencontainers.image.revision"])
+            print("Signed channel has identical build inputs at", labels["org.opencontainers.image.revision"])
             output(changed="false")
             return
-    output(changed="true", base=base, old=old)
+    output(changed="true", base=base, old=old, channel_old=target)
 
 
 def candidate():
@@ -232,7 +298,18 @@ def public_gate():
 
 
 def provenance():
-    verify_provenance(ENV["CANDIDATE"], ENV["GITHUB_SHA"])
+    sha = checked(ENV["CANDIDATE"])
+    verify_provenance(sha, ENV["GITHUB_SHA"])
+    # Attestation -> manifest -> config -> exact package lock and channel.
+    manifest = registry(IMAGE, sha, anonymous=True)
+    require(digest(manifest) == sha, "manifest mismatch")
+    config = subprocess.check_output(["skopeo", "inspect", "--raw", "--config", "docker://" + candidate()],
+                                     stderr=subprocess.DEVNULL)
+    require(digest(config) == json.loads(manifest)["config"]["digest"], "config mismatch")
+    labels = json.loads(config)["config"]["Labels"]
+    require(labels["org.opencontainers.image.revision"] == ENV["GITHUB_SHA"] and
+            labels["org.opencontainers.image.base.digest"] == ENV["BASE_SHA"] and
+            all(labels["io.tusx.inputs." + k] == v for k, v in selection().items()), "source binding mismatch")
 
 
 def verify_provenance(sha, revision):
@@ -267,19 +344,30 @@ def validate():
     require(ENV["CANDIDATE"] != (ENV["OLD"] or ENV["BASE_SHA"]), "rollback must differ")
 
 
-def freshness():
-    require(ENV["BASE_SHA"] == upstream(), "upstream changed")
+def main_head():
     head = json.loads(fetch("https://api.github.com/repos/" + REPO + "/branches/main"))
     require(head["commit"]["sha"] == ENV["GITHUB_SHA"], "source changed")
+
+
+def freshness():
+    from snapshots import recheck
+    require(ENV["BASE_SHA"] == upstream(checked(ENV["BASE_SHA"])), "upstream changed")
+    main_head()
     public_candidate()
+    if channel() == "security":
+        require((ENV["OLD"], ENV["CHANNEL_OLD"]) == security_prior(), "security channel changed")
+        recheck()
+        return
     if not ENV["OLD"]:
         require(bootstrap() and registry(IMAGE, "stable", anonymous=True) is None,
                 "stable exists or bootstrap not authorized")
     require(ENV["OLD"] == prior(), "prior changed")
+    recheck()
 
 
 def promote():
     require(ENV.get("PROMOTE_STABLE") == "enabled", "release disabled")
+    authorize_build(publish=True)
     require(ENV["PROOF"] == ENV["CANDIDATE"] and
             ENV["ROLLBACK"] == (ENV["OLD"] or ENV["BASE_SHA"]), "missing VM results")
     validate()
@@ -288,14 +376,27 @@ def promote():
     require(digest(data) == ENV["CANDIDATE"], "manifest changed")
     sign("release.pub")
     freshness()
-    registry(IMAGE, "stable", data)
-    require(digest(registry(IMAGE, "stable")) == ENV["CANDIDATE"], "tag mismatch")
-    verify(IMAGE, ENV["CANDIDATE"], "release.pub", claims())
+    tag = channel()
+    expected = ENV["CHANNEL_OLD"] if tag == "security" else ENV["OLD"]
+    registry(IMAGE, tag, data, if_match=expected or None)
+    require(digest(registry(IMAGE, tag, anonymous=True)) == ENV["CANDIDATE"], "tag mismatch")
+    proof = claims()
+    verify(IMAGE, ENV["CANDIDATE"], "release.pub", proof)
+    if ENV.get("GITHUB_STEP_SUMMARY"):
+        with open(ENV["GITHUB_STEP_SUMMARY"], "a") as report:
+            print(f"## Verified promotion to `{tag}`\n\n"
+                  f"- `build_run` → `{ENV['GITHUB_RUN_ID']}`\n"
+                  f"- `image_digest` → `{ENV['CANDIDATE']}`\n"
+                  f"- Package snapshot `{proof['snapshot']}` at source `{proof['revision']}`\n"
+                  f"- DX base `{proof['base']}`\n\n"
+                  "Preview in **Version a tested image** with `publish_version` blank.", file=report)
 
 
 def main():
     guard(ENV)
     command = sys.argv[1]
+    if command in ("build", "public-gate", "sign-test", "validate"):
+        authorize_build()
     if command == "guard":
         print("Public hosted runner gate passed")
     elif command == "space":
@@ -313,6 +414,7 @@ def main():
     elif command == "promote":
         promote()
     elif command == "build":
+        main_head()
         require(upstream() == ENV["BASE_SHA"], "base changed")
         require(shutil.disk_usage("/var/lib").free >= 32 * 1024**3, "need 32 GiB")
     else:
