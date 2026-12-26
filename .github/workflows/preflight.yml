@@ -1,60 +1,53 @@
-name: Ephemeral build check
+name: Disposable KVM and UEFI capacity check
 on:
   push:
     branches: [ci/verify-build]
-
 permissions: {}
 jobs:
-  preflight:
+  probe:
     if: >-
       github.repository == 'tusx/bazzite-dx-tusx' &&
       github.event.repository.visibility == 'public' &&
       github.ref == 'refs/heads/ci/verify-build'
     runs-on: ubuntu-26.04
-    timeout-minutes: 75
+    timeout-minutes: 12
     steps:
-      - name: Verify standard public runner and fetch public source anonymously
+      - name: Confirm standard hosted runner and inspect capacity
+        id: host
         env:
           VISIBILITY: ${{ github.event.repository.visibility }}
         run: |
           set -euo pipefail
           [[ $VISIBILITY == public && $RUNNER_ENVIRONMENT == github-hosted ]]
           [[ $RUNNER_ARCH == X64 && $RUNNER_OS == Linux ]]
-          git clone --quiet --no-tags --depth=1 --single-branch --branch ci/verify-build \
+          echo "Hosted Linux x64, CPUs $(nproc), available KiB $(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
+          free=$(df -B1 --output=avail /var/lib | tail -1)
+          echo "Initial available disk bytes $free"
+          if [[ ! -c /dev/kvm ]]; then echo "::error::KVM device absent"; exit 1; fi
+          if ((free < 46 * 1024 * 1024 * 1024)); then echo 'cleanup=yes' >> "$GITHUB_OUTPUT"; fi
+          git clone --quiet --depth=1 --single-branch --no-tags --branch ci/verify-build \
             https://github.com/tusx/bazzite-dx-tusx.git .
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python3 -B ci/test_pipeline.py
-          bash ci/setup.sh upstream-only
-      - name: Verify signed upstream manifest
-        run: |
-          set -euo pipefail
-          PYTHONPATH=ci python3 -B - <<'PY'
-          import os, pipeline
-          base = pipeline.upstream()
-          with open(os.environ["GITHUB_ENV"], "a") as env:
-              print("BASE_SHA=" + base, file=env)
-          PY
-      - name: Make space on the disposable runner
+      - name: Reclaim disposable runner space only if needed
+        if: steps.host.outputs.cleanup == 'yes'
         uses: ublue-os/remove-unwanted-software@695eb75bc387dbcd9685a8e72d23439d8686cba6
-      - name: Build locally and check the resulting payload
+      - name: Verify VM prerequisites and prepare a temporary UEFI variable store
         run: |
           set -euo pipefail
-          free=$(df -B1 --output=avail /var/lib | tail -1)
-          echo "Available bytes after cleanup $free"
-          ((free >= 32 * 1024 * 1024 * 1024))
-          context=$(bash ci/context.sh)
-          start=$(date +%s)
-          { sudo podman build --format oci --pull=always --layers=false \
-            --build-arg "BASE=ghcr.io/ublue-os/bazzite-dx@$BASE_SHA" \
-            --build-arg "DIGEST=$BASE_SHA" --build-arg "REVISION=$GITHUB_SHA" \
-            -t localhost/preflight "$context"; } > "$RUNNER_TEMP/build.log" 2>&1 || {
-              grep -E '^(STEP |\[[0-9]+/[0-9]+\] STEP |Missing (kernel components|firmware payload|command): [a-zA-Z0-9_, .-]+$|No packaged kernel$)' \
-                "$RUNNER_TEMP/build.log" | tail -15 | cut -c1-160 || true
-              grep -Eio 'no space left on device|too many layers|permission denied|failed to resolve|no match for argument|error pulling|mounting overlay|package [[:alnum:]_.+-]+ is not installed|not enough free space|signature verification failed|failed to download|exit status [0-9]+' \
-                "$RUNNER_TEMP/build.log" | tail -15 || true
-              exit 1
-          }
-          size=$(sudo podman image inspect --format '{{.Size}}' localhost/preflight)
-          echo "Build seconds $(( $(date +%s) - start )), image bytes $size, free bytes after $(df -B1 --output=avail /var/lib | tail -1)"
-          { sudo podman run --rm --pull=never --network=none --read-only -i \
-            --entrypoint /bin/bash localhost/preflight -s; } < build_files/check.sh
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends acl qemu-system-x86 ovmf-generic python3-virt-firmware
+          sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          command -v virt-fw-vars qemu-system-x86_64 podman skopeo >/dev/null
+          dpkg-query -W qemu-system-x86 ovmf-generic python3-virt-firmware
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' -fsSL https://raw.githubusercontent.com/ublue-os/bazzite/7f9bea07279444adb1d084a949a4a88a8711dbc2/secure_boot.der -o kernel.der
+          echo '4e5c68474cb133fd8984d9599762cece9100c3e6cd8a9709aeaabd85dd9e70d1  kernel.der' | sha256sum -c -
+          openssl x509 -inform DER -in kernel.der -out kernel.pem
+          virt-fw-vars --input /usr/share/OVMF/OVMF_VARS_4M.ms.fd --output vars.fd \
+            --secure-boot --add-mok "$(cat /proc/sys/kernel/random/uuid)" kernel.pem
+      - name: Start KVM with isolated OVMF and no network or guest disk
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          timeout 60s python3 -B "$GITHUB_WORKSPACE/ci/firmware-probe.py"

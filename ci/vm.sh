@@ -28,7 +28,7 @@ truncate -s 64G disk/guest.raw
     -v /var/lib/containers:/var/lib/containers -v /dev:/dev -v "$work/disk:/disk" \
     "$src@$prior" bootc install to-disk --via-loopback --generic-image \
     --filesystem ext4 --enforce-container-sigpolicy --target-imgref "$src@$prior" \
-    --karg systemd.wants=gate.service /disk/guest.raw; } >install.log 2>&1
+    --karg systemd.wants=g.service /disk/guest.raw; } >install.log 2>&1
 # All later deployments are fetched by the guest with its own enforced policy.
 sudo podman image rm "$src@$prior" >/dev/null
 cat > unit <<'UNIT'
@@ -63,7 +63,7 @@ for phase in before candidate after; do
         -drive if=pflash,unit=1,format=raw,file=vars.fd \
         -drive if=virtio,format=raw,file=disk/guest.raw -nic user,model=virtio-net-pci \
         -serial null -serial "file:$phase.serial" \
-        -fw_cfg name=opt/io.systemd.credentials/systemd.extra-unit.gate.service,file=unit \
+        -fw_cfg name=opt/io.systemd.credentials/systemd.extra-unit.g.service,file=unit \
         -fw_cfg name=opt/io.systemd.credentials/guest,file=guest.sh \
         -fw_cfg name=opt/io.systemd.credentials/request,file=request \
         -fw_cfg name=opt/io.systemd.credentials/check,file=check.sh \
