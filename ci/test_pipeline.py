@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import io
+import json
 import re
+from urllib.error import HTTPError
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 import pipeline as p
 
@@ -67,6 +70,80 @@ class Release(unittest.TestCase):
                 with patch.dict(p.ENV, GITHUB_EVENT_NAME=event, BOOTSTRAP=bootstrap):
                     with self.assertRaises(ValueError):
                         p.prior()
+
+    def test_prepublication_denial_is_only_provisional(self):
+        self.enterContext(patch("sys.stdout", io.StringIO()))
+        for code in (401, 403, 404, 500):
+            denied = HTTPError("", code, "", {}, None)
+            with self.subTest(code=code), patch.object(p, "registry", side_effect=denied), \
+                    patch.dict(p.ENV, GITHUB_EVENT_NAME="workflow_dispatch", BOOTSTRAP="true"):
+                if code == 500:
+                    with self.assertRaises(HTTPError):
+                        p.prior(planning=True)
+                else:
+                    self.assertEqual(p.prior(planning=True), "")
+                with self.assertRaises(HTTPError):
+                    p.prior()
+                with patch.dict(p.ENV, GITHUB_EVENT_NAME="schedule"), self.assertRaises(HTTPError):
+                    p.prior(planning=True)
+
+    def test_stable_cannot_be_bootstrapped_twice(self):
+        with patch.dict(p.ENV, GITHUB_EVENT_NAME="workflow_dispatch", BOOTSTRAP="true"), \
+                patch.object(p, "registry", return_value=b"existing"):
+            for plan in (True, False):
+                with self.assertRaisesRegex(ValueError, "stable already exists"):
+                    p.prior(planning=plan)
+
+    def test_registry_absence_must_be_specific(self):
+        for code in ("MANIFEST_UNKNOWN", "NAME_UNKNOWN", "DENIED"):
+            detail = json.dumps({"errors": [{"code": code}]}).encode()
+            error = HTTPError("", 404, "", {}, io.BytesIO(detail))
+            with patch.object(p, "fetch", side_effect=[b'{"token":"test"}', error]):
+                if code == "MANIFEST_UNKNOWN":
+                    self.assertIsNone(p.registry(p.IMAGE, "stable", anonymous=True))
+                else:
+                    with self.assertRaises(HTTPError):
+                        p.registry(p.IMAGE, "stable", anonymous=True)
+
+    def test_visibility_retry_is_anonymous_and_bounded(self):
+        self.enterContext(patch("sys.stdout", io.StringIO()))
+        data = json.dumps({"mediaType": p.MEDIA}).encode()
+        sha = p.digest(data)
+        denied = HTTPError("", 403, "", {}, None)
+        with patch.dict(p.ENV, CANDIDATE=sha, GITHUB_STEP_SUMMARY="summary",
+                        GITHUB_EVENT_NAME="workflow_dispatch", BOOTSTRAP="true"), \
+                patch("builtins.open", mock_open()), patch.object(p.time, "sleep") as pause:
+            with patch.object(p, "registry", side_effect=[denied, data, None]) as read:
+                p.public_gate()
+                self.assertEqual(read.call_count, 3)
+                self.assertTrue(all(c.kwargs["anonymous"] for c in read.call_args_list))
+                pause.assert_called_once_with(30)
+            with patch.object(p, "registry", side_effect=denied) as read:
+                with self.assertRaisesRegex(ValueError, "still unavailable"):
+                    p.public_gate()
+                self.assertEqual(read.call_count, 41)
+            with patch.object(p, "registry", return_value=b"wrong"), self.assertRaises(ValueError):
+                p.public_gate()
+
+    def test_late_stable_prevents_first_publication(self):
+        data = json.dumps({"mediaType": p.MEDIA}).encode()
+        with patch.dict(p.ENV, GITHUB_EVENT_NAME="workflow_dispatch", BOOTSTRAP="true",
+                        GITHUB_SHA=REV, OLD="", CANDIDATE=p.digest(data), BASE_SHA=A), \
+                patch.object(p, "upstream", return_value=A), \
+                patch.object(p, "fetch", return_value=json.dumps({"commit": {"sha": REV}})), \
+                patch.object(p, "registry", side_effect=[data, None, b"existing"]), \
+                self.assertRaisesRegex(ValueError, "stable already exists"):
+            p.freshness()
+
+    def test_bootstrap_write_is_conditional(self):
+        data = b"manifest"
+        with patch.dict(p.ENV, GITHUB_EVENT_NAME="workflow_dispatch", BOOTSTRAP="true",
+                        CANDIDATE=p.digest(data), OLD=""), \
+                patch.object(p, "fetch", side_effect=[b'{"token":"test"}', b""]) as fetch:
+            p.registry(p.IMAGE, "stable", data)
+            request = fetch.call_args.args[0]
+            self.assertEqual(request.method, "PUT")
+            self.assertEqual(request.get_header("If-none-match"), "*")
 
     def test_no_implicit_promotion(self):
         with patch.dict(p.ENV, PROMOTE_STABLE=""), self.assertRaisesRegex(ValueError, "release disabled"):

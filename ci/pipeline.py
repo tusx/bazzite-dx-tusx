@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,12 +50,12 @@ def fetch(request):
         return response.read()
 
 
-def registry(image, ref, body=None):
+def registry(image, ref, body=None, *, anonymous=False):
     name = image.removeprefix("ghcr.io/")
     scope = "pull" if body is None else "pull,push"
     query = urllib.parse.urlencode(dict(service="ghcr.io", scope=f"repository:{name}:{scope}"))
     auth = urllib.request.Request("https://ghcr.io/token?" + query)
-    if image == IMAGE and ENV.get("GH_TOKEN"):
+    if not anonymous and image == IMAGE and ENV.get("GH_TOKEN"):
         import base64
         login = ENV["GITHUB_ACTOR"] + ":" + ENV["GH_TOKEN"]
         auth.add_header("Authorization", "Basic " + base64.b64encode(login.encode()).decode())
@@ -63,12 +64,18 @@ def registry(image, ref, body=None):
                                      data=body, method="GET" if body is None else "PUT",
                                      headers={"Authorization": "Bearer " + token,
                                               "Accept": MEDIA, "Content-Type": MEDIA})
+    if body is not None:
+        require(image == IMAGE and ref == "stable" and digest(body) == checked(ENV["CANDIDATE"]),
+                "unexpected manifest write")
+        if not ENV["OLD"]:
+            require(bootstrap(), "bootstrap required")
+            request.add_header("If-None-Match", "*")
     try:
         return fetch(request)
     except urllib.error.HTTPError as error:
         if error.code == 404 and ref == "stable" and image == IMAGE and body is None:
             errors = json.loads(error.read()).get("errors", [])
-            if errors and errors[0].get("code") in ("MANIFEST_UNKNOWN", "NAME_UNKNOWN"):
+            if len(errors) == 1 and errors[0].get("code") == "MANIFEST_UNKNOWN":
                 return None
         raise
 
@@ -77,7 +84,8 @@ def verify(image, sha, key, claims=None):
     arguments = ["cosign", "verify", "--new-bundle-format=false", "--key", key]
     for name, value in (claims or {}).items():
         arguments.extend(["-a", name + "=" + value])
-    result = json.loads(subprocess.check_output(arguments + [image + "@" + checked(sha)]))
+    result = json.loads(subprocess.check_output(arguments + [image + "@" + checked(sha)],
+                                               stderr=subprocess.DEVNULL))
     require(any(item["critical"]["identity"]["docker-reference"] == image and
                 item["critical"]["image"]["docker-manifest-digest"] == sha
                 for item in result), "identity mismatch")
@@ -95,12 +103,24 @@ def upstream():
     return sha
 
 
-def prior():
-    data = registry(IMAGE, "stable")
-    if data is None:
-        require(ENV["GITHUB_EVENT_NAME"] == "workflow_dispatch" and
-                ENV.get("BOOTSTRAP") == "true", "first release requires explicit bootstrap")
+def bootstrap():
+    return ENV.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and ENV.get("BOOTSTRAP") == "true"
+
+
+def prior(*, planning=False):
+    try:
+        data = registry(IMAGE, "stable")
+    except urllib.error.HTTPError as error:
+        # A registry can deny token issuance before the first package exists.
+        # Only an isolated test tag may be uploaded on this provisional path.
+        if not (planning and bootstrap() and error.code in (401, 403, 404)):
+            raise
+        print("::notice::Bootstrap lookup inconclusive. Only a unique test tag may be created.")
         return ""
+    if data is None:
+        require(bootstrap(), "first release requires explicit bootstrap")
+        return ""
+    require(not bootstrap(), "stable already exists, stop bootstrap")
     sha = digest(data)
     verify(IMAGE, sha, "release.pub")
     return sha
@@ -122,7 +142,7 @@ def output(**values):
 
 
 def plan():
-    base, old = upstream(), prior()
+    base, old = upstream(), prior(planning=True)
     if old:
         config = json.loads(subprocess.check_output(
             ["skopeo", "inspect", "--config", "docker://" + IMAGE + "@" + old]))
@@ -138,20 +158,58 @@ def candidate():
     return IMAGE + "@" + checked(ENV["CANDIDATE"])
 
 
+def public_candidate():
+    sha = checked(ENV["CANDIDATE"])
+    data = registry(IMAGE, sha, anonymous=True)
+    require(digest(data) == sha and json.loads(data)["mediaType"] == MEDIA,
+            "anonymous candidate mismatch")
+
+
+def public_gate():
+    for attempt in range(41):
+        try:
+            public_candidate()
+            break
+        except urllib.error.HTTPError as error:
+            if error.code not in (401, 403, 404, 429, 502, 503, 504):
+                raise
+            if not attempt:
+                message = ("Anonymous GHCR read unavailable. Check package visibility now. "
+                           "Waiting up to 20 minutes. Retry failed jobs after making it public.")
+                print("::warning::" + message, flush=True)
+                with open(ENV["GITHUB_STEP_SUMMARY"], "a") as report:
+                    print(message, file=report)
+            require(attempt < 40, "anonymous GHCR pull still unavailable")
+            time.sleep(30)
+    if bootstrap():
+        require(registry(IMAGE, "stable", anonymous=True) is None, "stable exists, stop bootstrap")
+    print("Verified anonymous candidate manifest", checked(ENV["CANDIDATE"]))
+
+
 def provenance():
     subprocess.run(["gh", "attestation", "verify", "oci://" + candidate(), "--repo", REPO,
                     "--signer-workflow", WORKFLOW, "--source-digest", ENV["GITHUB_SHA"],
-                    "--source-ref", MAIN, "--deny-self-hosted-runners"], check=True)
+                    "--source-ref", MAIN, "--deny-self-hosted-runners",
+                    "--predicate-type", "https://slsa.dev/provenance/v1"], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print("Verified GitHub build provenance for the source revision")
 
 
 def sign(key):
     args = ["cosign", "sign", "-y", "--key", "env://COSIGN_PRIVATE_KEY",
-            "--new-bundle-format=false", "--use-signing-config=false"]
+            "--new-bundle-format=false", "--use-signing-config=false",
+            "--registry-referrers-mode=legacy", "--tlog-upload=true"]
     for name, value in claims().items():
         args.extend(["-a", name + "=" + value])
     require(SIGNER, "signing is not provisioned")
-    subprocess.run(args + [candidate()], check=True, env={**ENV, "COSIGN_PRIVATE_KEY": SIGNER})
+    subprocess.run(args + [candidate()], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   env={**ENV, "COSIGN_PRIVATE_KEY": SIGNER, "COSIGN_PASSWORD": ""})
     verify(IMAGE, ENV["CANDIDATE"], key, claims())
+    attachment = "sha256-" + checked(ENV["CANDIDATE"]).split(":")[1] + ".sig"
+    manifest = json.loads(registry(IMAGE, attachment, anonymous=True))
+    require(any(layer.get("mediaType") == "application/vnd.dev.cosign.simplesigning.v1+json"
+                for layer in manifest["layers"]), "legacy signature attachment missing")
+    print("Verified signature and anonymous legacy attachment", key)
 
 
 def validate():
@@ -161,9 +219,14 @@ def validate():
 
 
 def freshness():
-    require(ENV["OLD"] == prior() and ENV["BASE_SHA"] == upstream(), "stale inputs")
+    require(ENV["BASE_SHA"] == upstream(), "upstream changed")
     head = json.loads(fetch("https://api.github.com/repos/" + REPO + "/branches/main"))
     require(head["commit"]["sha"] == ENV["GITHUB_SHA"], "source changed")
+    public_candidate()
+    if not ENV["OLD"]:
+        require(bootstrap() and registry(IMAGE, "stable", anonymous=True) is None,
+                "stable exists or bootstrap not authorized")
+    require(ENV["OLD"] == prior(), "prior changed")
 
 
 def promote():
@@ -181,13 +244,15 @@ def promote():
     verify(IMAGE, ENV["CANDIDATE"], "release.pub", claims())
 
 
-if __name__ == "__main__":
+def main():
     guard(ENV)
     command = sys.argv[1]
     if command == "guard":
         print("Public hosted runner gate passed")
     elif command == "plan":
         plan()
+    elif command == "public-gate":
+        public_gate()
     elif command == "sign-test":
         provenance()
         sign("test.pub")
@@ -201,3 +266,13 @@ if __name__ == "__main__":
         require(shutil.disk_usage("/var/lib").free >= 32 * 1024**3, "need 32 GiB")
     else:
         raise ValueError("unknown command")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except urllib.error.HTTPError as error:
+        sys.exit(f"Registry or GitHub API denied the request (HTTP {error.code}). Check package access.")
+    except subprocess.CalledProcessError as error:
+        tool = error.cmd[0]
+        sys.exit(f"{tool} failed during {sys.argv[1]} (exit {error.returncode}). Check provenance or signing setup.")

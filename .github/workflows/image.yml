@@ -116,14 +116,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null 2>&1 || {
+            echo "::error::GHCR login failed. Check workflow package permissions."
+            exit 1
+          }
           tag="test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          sudo podman push --authfile "$HOME/.docker/config.json" --format oci \
-            --digestfile "$RUNNER_TEMP/digest" localhost/candidate "docker://$IMAGE:$tag"
-          digest=$(cat "$RUNNER_TEMP/digest")
+          { sudo podman push --authfile "$HOME/.docker/config.json" --format oci \
+            --digestfile "$RUNNER_TEMP/digest" localhost/candidate "docker://$IMAGE:$tag"; } > "$RUNNER_TEMP/push.log" 2>&1 || {
+            echo "::error::Candidate upload failed. Check GHCR package write access and available disk."
+            exit 1
+          }
+          digest=$(sudo cat "$RUNNER_TEMP/digest")
           [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          skopeo inspect --raw "docker://$IMAGE@$digest" | jq -r '"Pushed layer bytes " + ([.layers[].size]|add|tostring)' >> "$GITHUB_STEP_SUMMARY"
+          skopeo inspect --raw --authfile "$HOME/.docker/config.json" "docker://$IMAGE@$digest" 2>/dev/null | jq -r '"Pushed layer bytes " + ([.layers[].size]|add|tostring)' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-name: ${{ env.IMAGE }}
@@ -131,8 +137,21 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
-  sign-test:
+  public-pull:
     needs: [plan, build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - name: Confirm anonymous access to the exact candidate before signing
+        env:
+          CANDIDATE: ${{ needs.build.outputs.candidate }}
+        run: python3 ci/pipeline.py public-gate
+
+  sign-test:
+    needs: [plan, build, public-pull]
     runs-on: ubuntu-26.04
     timeout-minutes: 12
     environment: candidate
@@ -146,7 +165,11 @@ jobs:
       - &login
         env:
           GH_TOKEN: ${{ github.token }}
-        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null 2>&1 || {
+            echo "::error::GHCR login failed. Check workflow package permissions."
+            exit 1
+          }
       - env:
           GH_TOKEN: ${{ github.token }}
           COSIGN_PRIVATE_KEY: ${{ secrets.TEST_SIGNING_SECRET }}

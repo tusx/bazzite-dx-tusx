@@ -38,6 +38,7 @@ branches, unreviewed changes and unauthorized deployments.
 2. Provision two independent Cosign key pairs out of band. Keep private
    material outside worktrees. Configure the candidate environment secret
    `TEST_SIGNING_SECRET` and release environment secret `SIGNING_SECRET`
+   as raw Cosign private PEMs with an empty passphrase,
    per the [template signing instructions](https://github.com/ublue-os/image-template#readme).
    Store the respective base64-encoded public PEMs as repository secrets
    `TEST_PUBLIC_B64` and `RELEASE_PUBLIC_B64`. Distribute the release
@@ -52,8 +53,13 @@ branches, unreviewed changes and unauthorized deployments.
 4. After signing setup, set `IMAGE_CI=enabled`. Dispatch with
    `capacity_only=false` and `bootstrap=true` for the first VM test
    without stable. Leave `allow_release=false`. The signed DX base is
-   the first prior boot. First publication can require making the package
-   public before retrying the VM run. Inspect all evidence.
+   the first prior boot. A first-time registry denial permits a unique
+   test tag only on this explicit bootstrap path. Watch the public-pull job
+   and make the package public if needed. It checks the manifest anonymously
+   every 30 seconds for up to 20 minutes. If that fails, retry failed jobs
+   on the same run after fixing visibility to reuse the uploaded digest.
+   An existing stable tag or an ambiguous final registry lookup blocks
+   bootstrap. Inspect all evidence.
 5. Only after release approval, set `PROMOTE_STABLE=enabled`. The first
    release needs another full initial dispatch with `allow_release=true`.
    Scheduled and main push jobs then promote automatically after all
@@ -68,6 +74,8 @@ The workflow checks upstream signatures and transparency log proofs with
 Cosign and builds from the exact digest in a fresh allowlisted context.
 It reports build time, local size, available disk and compressed layer
 bytes. A candidate gets GitHub build provenance and a test signature.
+The pinned Cosign version writes legacy signature attachments for
+containers/image and records signatures in the public transparency log.
 A separate credential-free guest boots a disposable loopback disk under
 KVM with Secure Boot and the Universal Blue certificate. Three distinct
 boots must report the exact prior, candidate and rolled-back prior digests.
