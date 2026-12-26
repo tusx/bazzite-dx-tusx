@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import re
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import pipeline as p
@@ -11,6 +13,18 @@ REV = "d" * 64
 
 
 class Release(unittest.TestCase):
+    def test_guest_service_name(self):
+        script = Path(__file__).with_name("vm.sh").read_text()
+        units = re.findall(r"--karg\s+systemd\.wants=(\S+\.service)\s", script)
+        self.assertEqual(len(units), 1)
+        names = re.findall(r"-fw_cfg\s+name=([^,\s]+),", script)
+        for name in names:
+            # QEMU reserves one byte of its 56-byte field for the terminator.
+            self.assertLessEqual(len(name.encode()), 55, name)
+        expected = "opt/io.systemd.credentials/systemd.extra-unit." + units[0]
+        self.assertIn(expected, names)
+        self.assertIn(f"name={expected},file=unit", script)
+
     def test_cost_scope(self):
         env = dict(GITHUB_REPOSITORY=p.REPO, GITHUB_REF=p.MAIN, GITHUB_SHA=REV,
                    RUNNER_ENVIRONMENT="github-hosted", VISIBILITY="public",
