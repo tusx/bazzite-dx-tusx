@@ -1,0 +1,67 @@
+name: Isolated signed update rehearsal
+on:
+  push:
+    branches: [ci/vm-rehearsal]
+permissions: {}
+concurrency:
+  group: isolated-vm-rehearsal
+  cancel-in-progress: false
+jobs:
+  rehearsal:
+    if: >-
+      github.repository == 'tusx/bazzite-dx-tusx' &&
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/ci/vm-rehearsal'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 65
+    env:
+      VISIBILITY: ${{ github.event.repository.visibility }}
+      REVIEW: 98e77356844d5ca0f9b33ba0901ac389763d5ccc52ba97bc37a4917359796b5a
+    steps:
+      - name: Confirm runner and exact recipe with anonymous checkout
+        id: host
+        run: |
+          set -euo pipefail
+          [[ $VISIBILITY == public && $RUNNER_ENVIRONMENT == github-hosted ]]
+          [[ $RUNNER_ARCH == X64 && $RUNNER_OS == Linux && -c /dev/kvm ]]
+          git clone --quiet --no-tags --single-branch -b ci/vm-rehearsal https://github.com/tusx/bazzite-dx-tusx.git .
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code "$REVIEW" HEAD -- Containerfile build_files LICENSE LICENSE.Apache-2.0 NOTICE ci/context.sh ci/pipeline.py ci/setup.sh ci/trust.sh
+          python3 -B ci/test_pipeline.py
+          bash ci/setup.sh upstream-only
+          free=$(df -B1 --output=avail /var/lib | tail -1)
+          if ((free < 80 * 1024**3)); then echo 'cleanup=yes' >> "$GITHUB_OUTPUT"; fi
+      - name: Verify official base signature and immutable digest
+        run: |
+          PYTHONPATH=ci python3 -B - <<'PY'
+          import os, pipeline
+          sha = pipeline.upstream()
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              print("BASE_SHA=" + sha, file=f)
+          PY
+      - name: Reclaim disposable runner space only if needed
+        if: steps.host.outputs.cleanup == 'yes'
+        uses: ublue-os/remove-unwanted-software@695eb75bc387dbcd9685a8e72d23439d8686cba6
+      - name: Check VM prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends acl qemu-system-x86 ovmf-generic python3-virt-firmware
+          sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          cd "$RUNNER_TEMP"
+          apt-get -qq download docker-registry
+          dpkg-deb -x docker-registry_*.deb distribution
+          test -x distribution/usr/bin/docker-registry
+          python3 - <<'PY'
+          import fcntl, shutil
+          with open('/dev/kvm', 'rb+', buffering=0) as kvm:
+              if fcntl.ioctl(kvm, 0xAE00, 0) != 12:
+                  raise SystemExit("KVM unavailable")
+          mem = int(next(s for s in open('/proc/meminfo') if s.startswith('MemAvailable:')).split()[1])*1024
+          disk = min(shutil.disk_usage(p).free for p in ('.','/var/lib'))
+          print("KVM 12, RAM bytes", mem, "free disk bytes", disk)
+          if mem < 10*1024**3 or disk < 68*1024**3:
+              raise SystemExit("Insufficient capacity")
+          PY
+      - name: Boot signed deployments, update by timer and roll back
+        run: bash ci/rehearse.sh
