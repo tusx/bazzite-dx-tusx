@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Only for a fresh, standard GitHub-hosted Linux runner.
+set -euo pipefail
+[[ $GITHUB_ACTIONS == true && $RUNNER_ENVIRONMENT == github-hosted ]]
+[[ $GITHUB_REPOSITORY == tusx/bazzite-dx-tusx && $GITHUB_REF == refs/heads/main ]]
+[[ $CANDIDATE =~ ^sha256:[a-f0-9]{64}$ ]]
+prior=${OLD:-$BASE_SHA}
+[[ $prior =~ ^sha256:[a-f0-9]{64}$ && $prior != "$CANDIDATE" ]]
+test -c /dev/kvm
+test "$(df --output=avail -BG /var/lib | tail -1 | tr -dc 0-9)" -gt 44
+sudo apt-get -qq update
+sudo apt-get -qq install -y --no-install-recommends acl qemu-system-x86 ovmf-generic python3-virt-firmware
+sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+test -w /dev/kvm
+work=$(mktemp -d "$RUNNER_TEMP/boot.XXXXXXXX")
+cp ci/{guest,trust}.sh build_files/check.sh test.pub "$work"
+src=ghcr.io/ublue-os/bazzite-dx
+key=upstream.pub
+if [[ -n $OLD ]]; then src=ghcr.io/tusx/bazzite-dx-tusx; key=release.pub; fi
+cosign verify --key "$key" --new-bundle-format=false "$src@$prior" >/dev/null
+# Do not copy runner registry credentials or keys into the VM.
+sudo podman pull --quiet "$src@$prior" >/dev/null
+cd "$work"
+curl --proto '=https' -fsSL https://raw.githubusercontent.com/ublue-os/bazzite/7f9bea07279444adb1d084a949a4a88a8711dbc2/secure_boot.der -o kernel.der
+echo '4e5c68474cb133fd8984d9599762cece9100c3e6cd8a9709aeaabd85dd9e70d1  kernel.der' | sha256sum -c -
+openssl x509 -inform DER -in kernel.der -out kernel.pem
+virt-fw-vars --input /usr/share/OVMF/OVMF_VARS_4M.ms.fd --output vars.fd \
+    --secure-boot --add-mok "$(cat /proc/sys/kernel/random/uuid)" kernel.pem
+mkdir disk
+truncate -s 64G disk/guest.raw
+{ sudo podman run --rm --privileged --pid=host --ipc=host --pull=never \
+    -v /var/lib/containers:/var/lib/containers -v /dev:/dev -v "$work/disk:/disk" \
+    "$src@$prior" bootc install to-disk --via-loopback --generic-image \
+    --filesystem ext4 --enforce-container-sigpolicy --target-imgref "$src@$prior" \
+    --karg systemd.wants=gate.service /disk/guest.raw; } >install.log 2>&1
+# All later deployments are fetched by the guest with its own enforced policy.
+sudo podman image rm "$src@$prior" >/dev/null
+cat > unit <<'UNIT'
+[Unit]
+ConditionPathExists=!/etc/initrd-release
+After=network-online.target display-manager.service firewalld.service uupd.timer
+Wants=network-online.target
+[Service]
+Type=oneshot
+TimeoutStartSec=65min
+ImportCredential=guest
+ImportCredential=request
+ImportCredential=trust
+ImportCredential=check
+ImportCredential=testkey
+ExecStart=/usr/bin/bash %d/guest
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/ttyS1
+UNIT
+declare -A seen=()
+for phase in before candidate after; do
+    expected=$prior
+    if [[ $phase == candidate ]]; then expected=$CANDIDATE; fi
+    nonce=$(openssl rand -hex 24)
+    echo "$phase $prior $CANDIDATE $(sha256sum < test.pub | cut -d' ' -f1) $nonce" > request
+    echo "Booting $phase"
+    timeout 70m qemu-system-x86_64 -nodefaults -display none -no-reboot -accel kvm \
+        -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on \
+        -cpu host -smp 2 -m 8192 -device virtio-rng-pci -device virtio-vga \
+        -drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
+        -drive if=pflash,unit=1,format=raw,file=vars.fd \
+        -drive if=virtio,format=raw,file=disk/guest.raw -nic user,model=virtio-net-pci \
+        -serial null -serial "file:$phase.serial" \
+        -fw_cfg name=opt/io.systemd.credentials/systemd.extra-unit.gate.service,file=unit \
+        -fw_cfg name=opt/io.systemd.credentials/guest,file=guest.sh \
+        -fw_cfg name=opt/io.systemd.credentials/request,file=request \
+        -fw_cfg name=opt/io.systemd.credentials/check,file=check.sh \
+        -fw_cfg name=opt/io.systemd.credentials/trust,file=trust.sh \
+        -fw_cfg name=opt/io.systemd.credentials/testkey,file=test.pub
+    boot=$(tr -d '\r' < "$phase.serial" | awk -v n="$nonce" -v p="$phase" -v d="$expected" \
+        'NF==5 && $1=="PASS" && $2==n && $3==p && $4==d { print $5 }')
+    [[ $boot =~ ^[0-9a-f-]{36}$ && -z ${seen[$boot]+x} ]]
+    seen[$boot]=1
+    echo "Verified $phase $expected"
+done
+printf 'proof=%s\nrollback=%s\n' "$CANDIDATE" "$prior" >> "$GITHUB_OUTPUT"

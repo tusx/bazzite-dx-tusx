@@ -1,0 +1,13 @@
+Bazzite DX TUSX
+
+The Containerfile and CI layout adapt the Apache-2.0 Universal Blue
+image-template by Universal Blue contributors, revision
+43906e4ec4cf82ab4d0f03dddad41bd229808cc1.
+https://github.com/ublue-os/image-template
+Changes include the pinned DX base, package set, build mounts, release
+gates, VM tests and signing flow. See LICENSE.Apache-2.0.
+
+Original project code is GPL-3.0-only. See LICENSE.
+Bazzite, firmware and other components retain their respective licenses.
+https://github.com/ublue-os/bazzite
+https://github.com/trapexit/mergerfs

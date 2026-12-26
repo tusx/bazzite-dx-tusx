@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: GPL-3.0-only
+import datetime
+import unittest
+from unittest.mock import patch
+
+import pipeline as p
+
+A = "sha256:" + "a" * 64
+B = "sha256:" + "b" * 64
+C = "sha256:" + "c" * 64
+REV = "d" * 64
+
+
+class Release(unittest.TestCase):
+    def test_cost_scope(self):
+        now = datetime.date(2025, 1, 1)
+        env = dict(GITHUB_REPOSITORY=p.REPO, GITHUB_REF=p.MAIN, GITHUB_SHA=REV,
+                   RUNNER_ENVIRONMENT="github-hosted", VISIBILITY="public",
+                   RUNNER_ARCH="X64", GITHUB_ACTIONS="true", PUBLIC_BUILD_UNTIL="2025-01-28")
+        p.guard(env, now)
+        for name, value in (("VISIBILITY", "private"), ("GITHUB_REF", "refs/heads/topic"),
+                            ("PUBLIC_BUILD_UNTIL", "2024-12-31"), ("PUBLIC_BUILD_UNTIL", "2025-01-29"),
+                            ("GITHUB_REPOSITORY", "fork/image"), ("RUNNER_ENVIRONMENT", "self-hosted")):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                p.guard({**env, name: value}, now)
+
+    def test_digests(self):
+        for bad in ("stable", A.upper(), "sha256:", B + "0", A + "\n", "@" + A):
+            with self.assertRaises(ValueError):
+                p.checked(bad)
+        self.assertEqual(B, p.checked(B))
+
+    def test_skip(self):
+        labels = {"org.opencontainers.image.base.digest": A,
+                  "org.opencontainers.image.revision": REV}
+        self.assertTrue(p.current(labels, A, REV))
+        self.assertFalse(p.current(labels, B, REV))
+        self.assertFalse(p.current(labels, A, "d" * 40))
+        self.assertFalse(p.current({}, A, REV))
+
+    def test_first_run(self):
+        with patch.object(p, "registry", return_value=None):
+            for event, bootstrap in [("schedule", "true"), ("workflow_dispatch", "false")]:
+                with patch.dict(p.ENV, GITHUB_EVENT_NAME=event, BOOTSTRAP=bootstrap):
+                    with self.assertRaises(ValueError):
+                        p.prior()
+
+    def test_incomplete_vm_result(self):
+        with patch.object(p, "registry", side_effect=AssertionError):
+            for proof, rollback in (("", A), (C, ""), (C, B), (B, A)):
+                with patch.dict(p.ENV, CANDIDATE=C, OLD=A, BASE_SHA=B, PROOF=proof, ROLLBACK=rollback):
+                    with self.assertRaises(ValueError):
+                        p.promote()
+
+    def test_stale_base(self):
+        with patch.dict(p.ENV, OLD=A, BASE_SHA=B), patch.object(p, "prior", return_value=A), \
+                patch.object(p, "upstream", return_value=C), self.assertRaises(ValueError):
+            p.freshness()
+
+    def test_failed_provenance(self):
+        with patch.dict(p.ENV, PROOF=C, ROLLBACK=A, OLD=A, CANDIDATE=C), \
+                patch.object(p, "provenance", side_effect=ValueError("unverified")), \
+                patch.object(p, "sign", side_effect=AssertionError), self.assertRaisesRegex(ValueError, "unverified"):
+            p.promote()
+
+
+if __name__ == "__main__":
+    unittest.main()

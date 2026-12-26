@@ -1,0 +1,9 @@
+*.key
+*.pem
+*.pub
+.env*
+*.raw
+*.qcow2
+*.fd
+*.log
+__pycache__/
