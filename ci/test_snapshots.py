@@ -33,8 +33,8 @@ class Packages(unittest.TestCase):
         self.enterContext(patch("sys.stdout", io.StringIO()))
         git_hash = hashlib.sha256(f"blob {len(RAW)}\0".encode() + RAW).hexdigest()
         self.enterContext(patch.object(u.dx, "state", return_value=u.dx.Policy()))
-        self.record = {"sha": HEAD, "parents": [{"sha": PREVIOUS}], "author": {"login": s.BOT},
-                       "committer": {"login": s.BOT},
+        self.record = {"sha": HEAD, "parents": [{"sha": PREVIOUS}], "author": {"login": s.BOT, "id": 41898282},
+                       "committer": {"login": s.BOT, "id": 41898282},
                        "commit": {"verification": {"verified": True}, "tree": {"sha": MAIN}}}
         self.blob = {"path": str(LOCK), "mode": "100644", "type": "blob", "size": len(RAW), "sha": git_hash}
         self.directory = {"path": "build_files", "mode": "040000", "type": "tree", "sha": "e" * len(MAIN)}
@@ -54,6 +54,18 @@ class Packages(unittest.TestCase):
             (self.data, {"content": base64.b64encode(RAW.upper()).decode()})):
             with patch.dict(target, changes), self.assertRaises(ValueError):
                 s.read_commit(HEAD, parent=PREVIOUS)
+
+    def test_github_signed_actions_commit(self):
+        with patch.dict(self.record, committer={"login": "web-flow", "id": 19864447}):
+            self.assertEqual(s.read_commit(HEAD, parent=PREVIOUS), DATA)
+            for target, changes in (
+                    (self.record["author"], {"login": "other"}),
+                    (self.record["author"], {"id": 1}),
+                    (self.record["committer"], {"login": "other"}),
+                    (self.record["committer"], {"id": 1}),
+                    (self.record["commit"]["verification"], {"verified": False})):
+                with patch.dict(target, changes), self.assertRaises(p.RequirementError):
+                    s.read_commit(HEAD, parent=PREVIOUS)
 
     def test_tree_order_independent_and_strict(self):
         with patch.dict(self.tree, {"tree": self.tree["tree"][::-1]}):

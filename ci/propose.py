@@ -342,9 +342,9 @@ def publish():
         p.main_head()
         api("git/refs", {"ref": "refs/heads/" + branch, "sha": sha})
     actual = api("commits/" + sha)
+    history.require_bot_signature(actual)
     p.require(actual["sha"] == sha and actual["commit"]["tree"]["sha"] == tree and
               [item["sha"] for item in actual["parents"]] == [head] and
-              actual["author"]["login"] == actual["committer"]["login"] == "github-actions[bot]" and
               ref_sha(branch) == sha, "proposal branch changed")
     p.main_head()
     merged = existing and merge_enabled(current, proposal) and merge_reviewed(branch, sha, actual)
