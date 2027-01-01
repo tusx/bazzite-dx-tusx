@@ -357,9 +357,20 @@ def publish():
               "The collaborator opens the PR. The owner reviews the exact head before any merge.", file=report)
 
 
+def report(stage, error):
+    if isinstance(error, p.RequirementError):
+        return (f"Input proposal {stage} rejected: {error}. "
+                "Inspect main and PR state before retrying.")
+    return (f"Input proposal {stage} failed ({type(error).__name__}). "
+            "Inspect main and PR state before retrying.")
+
+
 if __name__ == "__main__":
+    command = sys.argv[1] if len(sys.argv) == 2 else ""
+    stage = command if command in ("resolve", "publish") else "unknown"
     try:
+        p.require(stage != "unknown", "unexpected mode")
         authorize()
-        {"resolve": resolve, "publish": advance}[sys.argv[1]]()
+        {"resolve": resolve, "publish": advance}[stage]()
     except Exception as error:
-        sys.exit(f"Input proposal failed ({type(error).__name__}). Inspect main and PR state before retrying.")
+        sys.exit(report(stage, error))
