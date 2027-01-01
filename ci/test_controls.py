@@ -141,7 +141,7 @@ class Approval(unittest.TestCase):
 
     def test_only_reproduced_tree_reaches_merge(self):
         raw = base64.b64encode(encode(self.update).encode()).decode()
-        actor = {"login": "github-actions[bot]"}
+        actor = {"login": "github-actions[bot]", "id": 41898282}
         commit = {**self.actual, "author": actor, "committer": actor, "sha": self.sha,
                   "parents": [{"sha": self.head}]}
         for tree in ("wrong", "tree"):

@@ -39,13 +39,22 @@ def tip():
     return revision(refs[0]["object"]["sha"])
 
 
+def require_bot_signature(record):
+    # GitHub signs Actions Git Data API commits as web-flow on behalf of the bot.
+    author = record.get("author") or {}
+    committer = record.get("committer") or {}
+    bot = (BOT, 41898282)
+    p.require((author.get("login"), author.get("id")) == bot, "unexpected package author")
+    p.require((committer.get("login"), committer.get("id")) in (bot, ("web-flow", 19864447)),
+              "unexpected package committer")
+    p.require(record["commit"]["verification"]["verified"] is True, "unverified package signature")
+
+
 def verified_commit(sha, *, parent=None):
     record = api("commits/" + revision(sha))
-    commit = record["commit"]
     parents = [x["sha"] for x in record["parents"]]
-    p.require(record["sha"] == sha and len(parents) <= 1 and
-              record["author"]["login"] == record["committer"]["login"] == BOT and
-              commit["verification"]["verified"] is True, "unverified package commit")
+    p.require(record["sha"] == sha and len(parents) <= 1, "unexpected package revision or merge")
+    require_bot_signature(record)
     if parent is not None:
         p.require(parents == ([parent] if parent else []), "package parent changed")
     return record

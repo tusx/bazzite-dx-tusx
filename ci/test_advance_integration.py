@@ -56,8 +56,8 @@ class GitAPI:
         sha = self.hash("commit", body.encode())
         self.commits[sha] = {
             "sha": sha,
-            "author": {"login": s.BOT},
-            "committer": {"login": s.BOT},
+            "author": {"login": s.BOT, "id": 41898282},
+            "committer": {"login": "web-flow", "id": 19864447},
             "parents": [] if self.bad == "parent" else [{"sha": x} for x in parents],
             "commit": {"verification": {"verified": self.bad != "signature"},
                        "tree": {"sha": tree}, "message": message}}
@@ -144,7 +144,7 @@ class AdvanceIntegration(unittest.TestCase):
                 commit = api.commits[created]
                 self.assertTrue(commit["commit"]["verification"]["verified"])
                 self.assertEqual(commit["author"]["login"], s.BOT)
-                self.assertEqual(commit["committer"]["login"], s.BOT)
+                self.assertEqual(commit["committer"]["login"], "web-flow")
                 self.assertEqual(commit["parents"], [{"sha": parent}] if parent else [])
                 self.assertEqual(commit["commit"]["message"], dx.message(POLICY))
                 self.assertEqual(dx.state(created), POLICY)

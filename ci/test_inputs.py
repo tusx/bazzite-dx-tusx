@@ -165,8 +165,8 @@ class Proposals(unittest.TestCase):
                     u.publish()
 
     def test_branch_write_and_race(self):
-        commit = {"sha": OLD, "parents": [{"sha": HEAD}], "commit": {"tree": {"sha": "tree"}},
-                  "author": {"login": "github-actions[bot]"}, "committer": {"login": "github-actions[bot]"}}
+        commit = {"sha": OLD, "parents": [{"sha": HEAD}], "commit": {"tree": {"sha": "tree"}, "verification": {"verified": True}},
+                  "author": {"login": "github-actions[bot]", "id": 41898282}, "committer": {"login": "web-flow", "id": 19864447}}
         for first, last, actual in ((None, OLD, commit), (OLD, OLD, commit), (OLD, HEAD, commit),
                                     (OLD, OLD, {**commit, "parents": []}),
                                     (OLD, OLD, {**commit, "author": {"login": "other"}})):
