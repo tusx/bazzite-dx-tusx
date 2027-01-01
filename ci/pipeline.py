@@ -29,9 +29,13 @@ ENV = os.environ
 SIGNER = ENV.pop("COSIGN_PRIVATE_KEY", "")
 
 
+class RequirementError(ValueError):
+    """Static validation refusal whose message is safe to report."""
+
+
 def require(condition, reason):
     if not condition:
-        raise ValueError(reason)
+        raise RequirementError(reason)
 
 
 def digest(data):

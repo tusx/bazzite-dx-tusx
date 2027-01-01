@@ -37,7 +37,8 @@ class Packages(unittest.TestCase):
                        "committer": {"login": s.BOT},
                        "commit": {"verification": {"verified": True}, "tree": {"sha": MAIN}}}
         self.blob = {"path": str(LOCK), "mode": "100644", "type": "blob", "size": len(RAW), "sha": git_hash}
-        self.tree = {"truncated": False, "tree": [{"type": "tree", "path": "build_files"}, self.blob]}
+        self.directory = {"path": "build_files", "mode": "040000", "type": "tree", "sha": "e" * len(MAIN)}
+        self.tree = {"truncated": False, "tree": [self.directory, self.blob]}
         self.data = {"encoding": "base64", "size": len(RAW), "content": base64.b64encode(RAW).decode()}
         self.api = self.enterContext(patch.object(s, "api", side_effect={
             "commits/" + HEAD: self.record, f"git/trees/{MAIN}?recursive=1": self.tree,
@@ -51,6 +52,26 @@ class Packages(unittest.TestCase):
             (self.tree, {"truncated": True}), (self.tree, {"tree": self.tree["tree"] + [{}]}),
             (self.blob, {"path": ".github/workflows/image.yml"}), (self.blob, {"mode": "120000"}),
             (self.data, {"content": base64.b64encode(RAW.upper()).decode()})):
+            with patch.dict(target, changes), self.assertRaises(ValueError):
+                s.read_commit(HEAD, parent=PREVIOUS)
+
+    def test_tree_order_independent_and_strict(self):
+        with patch.dict(self.tree, {"tree": self.tree["tree"][::-1]}):
+            self.assertEqual(s.read_commit(HEAD, parent=PREVIOUS), DATA)
+        for target, changes in (
+                (self.tree, {"truncated": True}), (self.tree, {"tree": [self.directory]}),
+                (self.tree, {"tree": [self.directory, self.directory]}),
+                (self.tree, {"tree": [self.blob, self.blob]}),
+                (self.tree, {"tree": [self.directory, self.blob, copy.deepcopy(self.blob)]}),
+                (self.directory, {"path": "build_files/other"}), (self.directory, {"mode": "100644"}),
+                (self.directory, {"type": "blob"}), (self.directory, {"mode": None}),
+                (self.directory, {"sha": "e" * 40}), (self.directory, {"sha": "E" * 64}),
+                (self.blob, {"path": "build_files/other"}), (self.blob, {"mode": "100755"}),
+                (self.blob, {"type": "tree"}), (self.blob, {"size": 0}), (self.blob, {"size": 32769}),
+                (self.blob, {"size": True}), (self.blob, {"sha": "bad"}),
+                (self.data, {"encoding": "utf-8"}), (self.data, {"size": len(RAW) + 1}),
+                (self.data, {"content": base64.b64encode(RAW.upper()).decode()}),
+                (self.data, {"content": "not base64!"})):
             with patch.dict(target, changes), self.assertRaises(ValueError):
                 s.read_commit(HEAD, parent=PREVIOUS)
 

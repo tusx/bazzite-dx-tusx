@@ -54,11 +54,21 @@ def verified_commit(sha, *, parent=None):
 def read_commit(sha, *, parent=None):
     commit = verified_commit(sha, parent=parent)["commit"]
     tree = api("git/trees/" + revision(commit["tree"]["sha"]) + "?recursive=1")
-    p.require(tree["truncated"] is False and len(tree["tree"]) == 2, "unexpected package tree")
-    directory, blob = tree["tree"]
-    p.require(directory["path"] == str(LOCK.parent) and directory["type"] == "tree" and
-              blob["path"] == str(LOCK) and blob["type"] == "blob" and
-              blob["mode"] == "100644" and 0 < blob["size"] <= 32768, "unexpected package files")
+    entries = tree["tree"]
+    p.require(tree["truncated"] is False and isinstance(entries, list) and len(entries) == 2
+              and all(isinstance(entry, dict) and isinstance(entry.get("path"), str)
+                      for entry in entries), "unexpected package tree")
+    paths = [entry["path"] for entry in entries]
+    p.require(len(set(paths)) == 2 and set(paths) == {str(LOCK.parent), str(LOCK)},
+              "unexpected package files")
+    by_path = {entry["path"]: entry for entry in entries}
+    directory, blob = by_path[str(LOCK.parent)], by_path[str(LOCK)]
+    oid = lambda value: isinstance(value, str) and p.REVISION.fullmatch(value) and len(value) == len(sha)
+    p.require(directory.get("type") == "tree" and directory.get("mode") == "040000"
+              and oid(directory.get("sha")), "unexpected package directory")
+    p.require(blob.get("type") == "blob" and blob.get("mode") == "100644"
+              and type(blob.get("size")) is int and 0 < blob["size"] <= 32768
+              and oid(blob.get("sha")), "unexpected package files")
     contents = api("git/blobs/" + revision(blob["sha"]))
     p.require(contents["encoding"] == "base64" and contents["size"] == blob["size"], "invalid blob")
     raw = base64.b64decode(contents["content"].replace("\n", ""), validate=True)
