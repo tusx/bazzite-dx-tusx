@@ -1,0 +1,24 @@
+name: Check package signing
+on:
+  push:
+    branches: [fix/package-verification]
+permissions:
+  contents: write
+jobs:
+  check:
+    if: github.actor == 'tusx' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 3
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          tree=$(echo '{"tree":[{"path":"build_files/test","mode":"100644","type":"blob","content":"test"}]}' | gh api repos/{owner}/{repo}/git/trees --input - --jq .sha)
+          sha=$(jq -n --arg tree "$tree" '{tree:$tree,parents:[],message:"Check package signing"}' | gh api repos/{owner}/{repo}/git/commits --input - --jq '.verification.reason, .sha' | tee /dev/stderr | tail -1)
+          for delay in 0 5 15; do
+            sleep "$delay"
+            gh api "repos/{owner}/{repo}/commits/$sha" --jq '[.sha,.author.login,.committer.login,.commit.verification.reason,.commit.verification.verified,.parents|length]' 
+            gh api "repos/{owner}/{repo}/commits/$sha" --jq '[.sha,.author.login,.committer.login,.commit.verification.reason,.commit.verification.verified]'
+          done
