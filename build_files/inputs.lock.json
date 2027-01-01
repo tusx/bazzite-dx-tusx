@@ -1,0 +1,17 @@
+{
+  "base": "sha256:312fc9ff550f01d2a094ea4ba782b0c7c82dd18cfa0326912b093daab39d280d",
+  "fedora": "45",
+  "mergerfs": {
+    "archive": "0cf8692e1687c8a1140c714966c6f5f4b498a1537f1a0bef5665082ecb35fc12",
+    "license": "5bf5ab72b9a8d4405b8e3c15aaea4e2eab39e18d105c15a1b24e6133f1b00892",
+    "version": "2.42.0"
+  },
+  "rpms": {
+    "nodejs-1:22.23.4-5.fc45.x86_64": "6d52265ef099348a99206cd75be71dfd31eeb0425e379f9c1efa7b87cce6de27",
+    "nodejs-npm-2:10.9.9-1.22.23.4.5.fc45.x86_64": "a0048e79efa9d2a9029defee02b34a03a4b8e20b58a2bbd87329924d43bca16f",
+    "nodejs22-1:22.23.4-5.fc45.x86_64": "4c13b8aa1a4242c5a212ea2ed3a52325b1085d727102614dbeeb0645abd060e3",
+    "nodejs22-libs-1:22.23.4-5.fc45.x86_64": "910797de897f3e5297af54939cde02577f8d88cbdd26a8bfc2bc51d84b2ba496",
+    "nodejs22-npm-2:10.9.9-1.22.23.4.5.fc45.noarch": "334b40383b6a07b6460356696ee63d04d3d9dc7b2eba00b1ecf884723bb708e5",
+    "syncthing-0:2.2.0-1.fc45.x86_64": "d66478defdfd8243ccaaa3db322ac2165dab49cd6610287340241b180a699d0e"
+  }
+}
